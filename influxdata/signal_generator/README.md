@@ -46,7 +46,7 @@ This plugin has no required parameters.
 | `measurement`              | string        | `signal`              | Measurement to write to. A non-empty string without line breaks, not starting with `#`, not ending with a backslash. A space is currently rejected when the lines are built (see [Names](#names)).                                                      |
 | `field`                    | string        | `value`               | Name of the float field that holds the generated value. A non-empty string other than `time`, without line breaks, not ending with a backslash, different from every tag key. A space, a comma and `=` are currently rejected when the lines are built. |
 | `tags`                     | string/object | none                  | Tags written with every point. Accepts the compact form, a JSON object, or a TOML table (see [Value formats](#value-formats)). Keys follow the `field` rules; values are non-empty, without line breaks; a `null` value skips that tag.                 |
-| `points_per_second`        | float         | `1.0`                 | Point rate. A number above 0 and up to `1000000`. Points are placed on a grid with a step of `1 / points_per_second` seconds. Above `800000` set `jitter_amplitude_seconds` explicitly (see [Timestamp jitter](#timestamp-jitter)).                     |
+| `points_per_second`        | float         | `1.0`                 | Point rate. A number above 0 and up to `1000000`. Nominal point `k` lies at `k / points_per_second` seconds of Unix time for every trigger. Above `800000` set `jitter_amplitude_seconds` explicitly (see [Timestamp jitter](#timestamp-jitter)).       |
 | `max_points_per_run`       | integer       | `1000000`             | Upper bound of grid points processed per run. An integer from `1` to `10000000`. A larger window is caught up over the next runs and the run logs a backlog warning (see [Catch-up and limits](#catch-up-and-limits)).                                  |
 | `jitter_amplitude_seconds` | float         | 10% of point interval | Maximum timestamp offset in seconds. A number of `0` or more; `0` turns jitter off. Must leave at least 1 microsecond between neighbouring points: `1 / points_per_second - 2 * amplitude >= 0.000001`. Unset: 0.1 / `points_per_second`.               |
 | `jitter_seed`              | integer       | none                  | Makes the per-timestamp jitter reproducible. An integer from `-9223372036854775808` to `18446744073709551615`. Unset: random.                                                                                                                           |
@@ -101,6 +101,8 @@ Values in the TOML file override trigger arguments and environment variables, an
 
 [signal_generator_scheduled_config.toml](signal_generator_scheduled_config.toml)
 
+Every setting in the example file is commented out and shows its default or an example value, so the file changes nothing until you uncomment a line. Uncomment only the settings the file must control: each uncommented setting overrides the same setting from trigger arguments and environment variables. An uncommented `[tags]` table replaces the tags from the other sources even when it is empty.
+
 For more information on using TOML configuration files, see the Using TOML Configuration Files section in the [influxdb3_plugins/README.md](/README.md).
 
 ### Timestamp jitter
@@ -116,7 +118,7 @@ Each generated timestamp receives an independent random offset from `[-jitter_am
 
 Set `jitter_amplitude_seconds=0` to preserve perfectly regular timestamps. The plugin rejects jitter settings that could produce duplicate or reordered timestamps: the distance between neighbouring points minus twice the amplitude must be at least 1 microsecond.
 
-With the default amplitude this rule holds up to `points_per_second=800000`. Above that, set `jitter_amplitude_seconds` explicitly (for example `0`). The timestamps are chained in `float64` arithmetic, so they are quantized to about 240 nanoseconds and the real rate deviates slightly from `points_per_second`: by a fraction of a percent at 5000 to 25000 points per second and by a few percent near `1000000`, where a window carries more points than `points_per_second` times its length. The `Backlog` figure counts the nominal interval, so at such rates the real remainder is a few percent higher.
+With the default amplitude this rule holds up to `points_per_second=800000`. Above that, set `jitter_amplitude_seconds` explicitly (for example `0`). Timestamps are computed in `float64` seconds and written in nanoseconds, so a written timestamp can be up to about 256 nanoseconds away from the exact grid time. The number of points is exact.
 
 ### Simulated gaps
 
@@ -140,13 +142,15 @@ Set `gap_enabled=false` to disable simulated gaps entirely. Simulated gaps trigg
 
 ### Catch-up and limits
 
-The generator keeps the nominal time of the last generated grid point in the trigger cache. Each run generates the grid points in `(last_time, now]`, where `now` is the server clock (`time.time()`), so the data covers the whole span between runs whatever the trigger schedule.
+Nominal point times lie on a fixed grid: grid point `k` is at `k / points_per_second` seconds of Unix time (whole seconds at `points_per_second=1`), and jitter then offsets each written timestamp. The grid does not depend on when the trigger started, on its schedule or on restarts.
+
+The generator keeps the nominal time of the last generated grid point in the trigger cache (`last_time`). Each run generates the grid points in `(last_time, now]`, where `now` is the server clock (`time.time()`), so the data covers the whole span between runs whatever the trigger schedule.
 
 - **Chunks**: points are generated, turned into lines and written in chunks of 10 000 grid points, so memory use does not grow with the window. After a chunk is written, `last_time` moves to its last grid point.
 - **`max_points_per_run`**: a run processes at most this many grid points (counted before gap removal). When the window holds more, the run writes the first `max_points_per_run` points, logs `Backlog: <M> points behind, writing <max_points_per_run> per run` as a warning, and the following runs catch up. A rate that produces more points per trigger period than `max_points_per_run` falls further behind with every run.
 - **Run time**: generating and writing about 1 000 000 points takes a few seconds without seeds. Seeded `jitter_seed` and seeded `noise` or `spike` draw a new random generator for every point, so such runs take several times longer (the order of ten seconds per 1 000 000 points). A synchronous trigger blocks its next run until the current one finishes: lower `max_points_per_run` when a run must stay short.
 - **Permanent write error**: when building or writing a chunk fails (for example a column type conflict), the run stops and `last_time` stays on the last written chunk. Every following run repeats the failing chunk and logs the error, and the window grows up to `max_points_per_run`. Once the cause is fixed, the generator catches up in slices.
-- **No points**: when `1 / points_per_second` is longer than the window, no point is generated, `last_time` does not move and the run logs `No points to generate (interval too short)`. When the clock is behind `last_time` by more than one grid interval, the run logs a `Clock is ... s behind the last generated point` warning instead.
+- **No points**: when no grid point falls in the window (for example `1 / points_per_second` is longer than the trigger period), no point is generated, `last_time` does not move and the run logs `No points to generate (interval too short)`. When the clock is behind `last_time` by more than one grid interval, the run logs a `Clock is ... s behind the last generated point` warning instead.
 
 Chunks are written one by one, so a window is not written atomically: if chunk 3 fails, chunks 1 and 2 stay written and are not written again.
 
@@ -156,13 +160,14 @@ Writes use `no_sync=True`: a chunk is acknowledged before the WAL flush (about 1
 
 The generator keeps `last_time` and the auto-generated gap seed in the trigger cache, which belongs to one trigger on one node.
 
-- The cache is cleared on a server restart, on trigger `disable` followed by `enable`, and when the trigger is deleted and created again. The next run then initializes the generator again: it stores the current time, writes nothing, and generates a new gap seed unless `gap_seed` is set. Points between the last written point and that run are not generated.
+- The cache is cleared on a server restart, on trigger `disable` followed by `enable`, and when the trigger is deleted and created again. The next run then initializes the generator again: it stores the current time, writes nothing, and generates a new gap seed unless `gap_seed` is set. Points between the last written point and that run are not generated; the points after it continue on the same grid.
 - The cache is kept when the plugin file is overwritten.
 
 ### Cluster and concurrency
 
-- **One process node**: every process node of an Enterprise cluster has its own cache. The trigger runs are spread over all process nodes, and each node keeps its own `last_time`, so the same window can be written more than once. Run the plugin with exactly one process node.
-- **Synchronous trigger**: a synchronous trigger (the default) never overlaps its runs. With `--run-asynchronous` the runs can overlap when one run lasts longer than the trigger period, which happens at high `points_per_second` or after a long pause; overlapping runs read the same `last_time` and write the same window twice. At a low rate and a long period, such as 1 point per second every 15 minutes, a run takes milliseconds and cannot overlap.
+- **One process node**: every process node of an Enterprise cluster has its own cache. The trigger runs are spread over all process nodes, and each node keeps its own `last_time`, so the same grid points can be generated more than once. With the default random jitter they are stored as extra rows; with jitter off or seeded they get the same timestamps and overwrite each other, which replaces the value of an unseeded `noise` or `spike`. Unless `gap_seed` is set, each node also has its own gap schedule, so a point cut by one node can still be written by another and the simulated gaps mostly disappear. Run the plugin with exactly one process node.
+- **Two triggers into one series**: two triggers with the same `points_per_second` that write the same measurement and tags generate the same grid points, with the same effect as two process nodes. Their points overwrite each other when jitter is off or both use the same `jitter_seed` and amplitude; otherwise they are stored as extra rows. Give each trigger its own measurement or tag value to keep two series.
+- **Synchronous trigger**: a synchronous trigger (the default) never overlaps its runs. With `--run-asynchronous` the runs can overlap when one run lasts longer than the trigger period, which happens at high `points_per_second` or after a long pause; overlapping runs read the same `last_time` and generate the same window again, once per overlapping run; they also share the interpreter and slow each other down, so the series falls behind the clock. At a low rate and a long period, such as 1 point per second every 15 minutes, a run takes milliseconds and cannot overlap.
 
 ### Names
 
@@ -211,7 +216,7 @@ If the sum of these values over all waveforms is not finite, the run is refused 
 | `noise` | `stddev`, `mean`, `seed`                                | `0.1`, `0.0`, none          | `stddev` >= 0; `seed` an integer from -2^63 to 2^64-1                                                                                                | Gaussian noise. With `seed`, the value depends only on the seed, the waveform's position in the list and the point's time.                                                                               |
 | `spike` | `probability`, `min_amplitude`, `max_amplitude`, `seed` | `0.01`, `5.0`, `10.0`, none | `probability` 0 to 1; `min_amplitude` >= 0; `max_amplitude` >= 0, at least `min_amplitude` when both are set; `seed` an integer from -2^63 to 2^64-1 | 1% chance of a spike per point. Magnitude drawn uniformly from `[min, max]` with random sign. With `seed`, the value depends only on the seed, the waveform's position in the list and the point's time. |
 
-`seed` must be an integer (not a string, a decimal number or a boolean). With a `seed`, a point at the same nominal time gets the same value however the window is split across runs. Without a `seed`, every point is drawn independently.
+`seed` must be an integer (not a string, a decimal number or a boolean). With a `seed`, a point at the same nominal time gets the same value however the window is split across runs and whichever trigger generates it. Without a `seed`, every point is drawn independently.
 
 The 0-based position of a waveform in the list is part of its seeded key. Two `noise` waveforms with the same `seed` therefore give independent values, and moving a waveform within the list changes its seeded values. A key `_index` in a waveform is rejected as an unknown parameter.
 
@@ -284,7 +289,7 @@ influxdb3 create trigger \
 
 ### Scheduled trigger with a TOML file
 
-Copy `signal_generator_scheduled_config.toml` to the plugin directory and reference it:
+Copy `signal_generator_scheduled_config.toml` to the plugin directory, uncomment the settings to change, and reference it:
 
 ```bash
 influxdb3 create trigger \
@@ -404,6 +409,8 @@ influxdb3 create trigger \
 ```
 
 Expected output: after the second execution the log shows a line such as `Wrote 10 points to signal.value`, or a summary with `removed by N gap windows` when a gap cut points, and `SELECT time, value FROM signal` returns about one point per second.
+
+Triggers with these settings write the same points whenever they are created and whatever their schedule: two such triggers, for example in two databases, hold identical rows over the time range they share. Each trigger writes up to its own run time, so at a given moment one of them can hold a few newer points than the other.
 
 ### Waveform examples
 
@@ -585,7 +592,7 @@ Key operations:
 
 Generates and writes the window in chunks:
 
-1. `iter_grid` yields nominal grid points by chained addition from `last_time`, limited to `max_points_per_run`
+1. `iter_grid` yields the grid points in `(last_time, now]`, limited to `max_points_per_run`; `grid_index` and `grid_time` map between a time and the grid point `k / points_per_second`
 2. For each chunk of 10 000 points: evaluate the combined waveform at the nominal times, apply jitter (`apply_timestamp_jitter`), remove points inside simulated gap windows (`apply_gaps`), build lines with `build_line_typed` and write them with `write_data` (`no_sync=True`, no retries)
 3. After each written chunk, store its last nominal time as `last_time`
 4. Log the backlog warning and the summary, or the error that stopped the run
@@ -664,7 +671,7 @@ influxdb3 query \
 
 #### Issue: No points generated (interval too short)
 
-**Cause**: The trigger fires more frequently than `1 / points_per_second` seconds, so no grid point falls in the interval. The log shows `No points to generate (interval too short)`.
+**Cause**: The trigger fires more often than every `1 / points_per_second` seconds, so some windows contain no grid point. The log shows `No points to generate (interval too short)`.
 
 **Solution**: This is harmless: the next run covers the longer window. To get points on every run, increase `points_per_second` or reduce trigger frequency.
 
@@ -680,15 +687,15 @@ influxdb3 query \
 
 **Solution**: This is expected behavior. To confirm a missing span is a simulated gap rather than a real failure, check the logs — runs that removed points report `... (N generated, M removed by K gap windows)`. Log rows appear with a delay of a few seconds up to about a minute; read them by `trigger_name` and order them by `event_time`. Set `gap_enabled=false` for continuous output.
 
-#### Issue: Data is duplicated or misaligned
+#### Issue: Points are duplicated or overwritten
 
-**Cause**: The trigger was created with `--run-asynchronous` and its runs overlap (a run lasts longer than the trigger period), or the plugin runs on more than one process node.
+**Cause**: The same grid points were generated more than once: the trigger was created with `--run-asynchronous` and its runs overlap (a run lasts longer than the trigger period), the plugin runs on more than one process node, or two triggers write the same measurement and tags. Repeated points with the same timestamps (jitter off, or the same `jitter_seed` and amplitude) overwrite each other; with random jitter they are stored as extra rows. Unless `gap_seed` is set, each writer cuts its own gaps, so the simulated gaps mostly disappear.
 
-**Solution**: Recreate the trigger without `--run-asynchronous` (or lower `points_per_second` or `max_points_per_run` so that a run is shorter than the period) and keep exactly one process node (see [Cluster and concurrency](#cluster-and-concurrency)).
+**Solution**: Recreate the trigger without `--run-asynchronous` (or lower `points_per_second` or `max_points_per_run` so that a run is shorter than the period), keep exactly one process node, and give each trigger its own measurement or tag value (see [Cluster and concurrency](#cluster-and-concurrency)).
 
 #### Issue: Signal restarts or a span is missing after a restart
 
-**Cause**: Deterministic waveforms (sine, square, triangle, sawtooth) are anchored to absolute Unix time, so they stay at the correct phase for any wall-clock time. The cache, however, is cleared on a server restart, trigger `disable` and `enable`, and trigger re-creation. The next run initializes the generator again, writes nothing, and the span since the last written point is not generated. A new gap schedule starts unless `gap_seed` is set (see [Cache and state](#cache-and-state)).
+**Cause**: Deterministic waveforms (sine, square, triangle, sawtooth) are anchored to absolute Unix time, so they stay at the correct phase for any wall-clock time. The cache, however, is cleared on a server restart, trigger `disable` and `enable`, and trigger re-creation. The next run initializes the generator again, writes nothing, and the span since the last written point is not generated; the following points continue on the same grid. A new gap schedule starts unless `gap_seed` is set (see [Cache and state](#cache-and-state)).
 
 **Solution**: Set `gap_seed` for a stable gap schedule. Overwriting the plugin file keeps the cache.
 

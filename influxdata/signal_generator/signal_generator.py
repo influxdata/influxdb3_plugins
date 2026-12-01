@@ -29,7 +29,7 @@
         {
             "name": "points_per_second",
             "example": "1.0",
-            "description": "Point rate: a number above 0 and up to 1000000, applied as a grid step of 1/points_per_second seconds. Above 800000 set jitter_amplitude_seconds explicitly. Defaults to 1.0.",
+            "description": "Point rate: a number above 0 and up to 1000000. Nominal point times lie on a fixed grid: point k at k/points_per_second seconds of Unix time, regardless of when the trigger started; jitter then offsets each timestamp. Above 800000 set jitter_amplitude_seconds explicitly. Defaults to 1.0.",
             "required": false
         },
         {
@@ -1004,34 +1004,77 @@ def build_gap_config(settings, cache):
     }
 
 
-def _grid_limit(now, interval):
-    return now + interval * 1e-9
+def grid_time(index, points_per_second):
+    """Return the Unix time in seconds of grid point `index`.
 
+    Grid point `k` lies at `k / points_per_second` seconds of Unix time, so the
+    grid is the same for every trigger and does not depend on when it started.
 
-def iter_grid(last_time, now, interval):
-    """Yield the nominal grid points in (last_time, now] lazily.
+    Args:
+        index: Integer number of the grid point.
+        points_per_second: Point rate.
 
-    Points are built by chained addition from last_time, so the same
-    timestamps result however the window is split across runs. Stops if a
-    step does not advance the time.
+    Returns:
+        The nominal time of the point in epoch seconds.
     """
-    limit = _grid_limit(now, interval)
-    t = last_time
-    while True:
-        next_t = t + interval
-        if not (t < next_t <= limit) or not math.isfinite(next_t):
-            return
-        t = next_t
-        yield t
+    return index / points_per_second
 
 
-def count_grid_points_left(t, now, interval):
-    """Estimate the grid points after t that still fit in (t, now]."""
-    limit = _grid_limit(now, interval)
-    next_t = t + interval
-    if next_t <= t or next_t > limit:
+def grid_index(moment, points_per_second):
+    """Return the index of the last grid point not later than `moment`.
+
+    Args:
+        moment: Finite time in epoch seconds.
+        points_per_second: Point rate.
+
+    Returns:
+        The largest integer `k` with `grid_time(k, points_per_second) <= moment`.
+    """
+    index = math.floor(moment * points_per_second)
+    # The product is rounded, so the estimate is settled against the grid times.
+    while grid_time(index + 1, points_per_second) <= moment:
+        index += 1
+    while grid_time(index, points_per_second) > moment:
+        index -= 1
+    return index
+
+
+def iter_grid(last_time, now, points_per_second):
+    """Yield the grid points in (last_time, now] lazily, oldest first.
+
+    The points depend only on the grid, so the same timestamps result however
+    the window is split across runs and whichever trigger generates them.
+
+    Args:
+        last_time: Start of the window, exclusive, epoch seconds.
+        now: End of the window, inclusive, epoch seconds.
+        points_per_second: Point rate.
+
+    Yields:
+        The nominal time of each grid point in the window, epoch seconds.
+    """
+    if last_time >= now:
+        return
+    first_index = grid_index(last_time, points_per_second) + 1
+    last_index = grid_index(now, points_per_second)
+    for index in range(first_index, last_index + 1):
+        yield grid_time(index, points_per_second)
+
+
+def count_grid_points_left(t, now, points_per_second):
+    """Return the number of grid points in (t, now].
+
+    Args:
+        t: Start of the window, exclusive, epoch seconds.
+        now: End of the window, inclusive, epoch seconds.
+        points_per_second: Point rate.
+
+    Returns:
+        The exact number of points, 0 when `t` is not before `now`.
+    """
+    if t >= now:
         return 0
-    return max(1, int((limit - t) // interval))
+    return grid_index(now, points_per_second) - grid_index(t, points_per_second)
 
 
 @dataclass
@@ -1045,7 +1088,7 @@ class GenerationResult:
 
 
 def run_generation(influxdb3_local, settings, last_time, now, task_id):
-    """Generate the points in (last_time, now] and write them in chunks.
+    """Generate the grid points in (last_time, now] and write them in chunks.
 
     At most `max_points_per_run` points are processed per run. After each
     chunk is written, the cache `last_time` moves to the nominal time of the
@@ -1055,20 +1098,25 @@ def run_generation(influxdb3_local, settings, last_time, now, task_id):
     Args:
         influxdb3_local: Engine API object (cache, writes, logging).
         settings: Validated Settings.
-        last_time: Nominal time of the last generated point, epoch seconds.
+        last_time: Start of the window, exclusive, epoch seconds: the nominal
+            time of the last generated point, or the clock time of the first
+            run while no point has been generated.
         now: Upper bound of the window, epoch seconds.
         task_id: Short id prefixed to every log line.
 
     Returns:
         GenerationResult with the counters of the run.
     """
-    interval = 1.0 / settings.points_per_second
+    points_per_second = settings.points_per_second
+    interval = 1.0 / points_per_second
     waveform = build_waveform(settings.waveforms)
     gap_config = build_gap_config(settings, influxdb3_local.cache)
     measurement = settings.measurement
     field = settings.field
 
-    nominal_times = islice(iter_grid(last_time, now, interval), settings.max_points_per_run)
+    nominal_times = islice(
+        iter_grid(last_time, now, points_per_second), settings.max_points_per_run
+    )
     result = GenerationResult()
     span_start = span_end = None
     last_nominal = None
@@ -1142,7 +1190,7 @@ def run_generation(influxdb3_local, settings, last_time, now, task_id):
         return result
 
     if not result.failed:
-        behind = count_grid_points_left(last_nominal, now, interval)
+        behind = count_grid_points_left(last_nominal, now, points_per_second)
         if behind:
             influxdb3_local.warn(
                 f"[{task_id}] Backlog: {behind} points behind, "

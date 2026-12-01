@@ -10,6 +10,7 @@ import math
 import random
 import re
 import sys
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -31,6 +32,8 @@ from signal_generator import (  # noqa: E402
     count_grid_points_left,
     gap_window,
     get_last_time,
+    grid_index,
+    grid_time,
     in_gap,
     iter_grid,
     load_settings,
@@ -58,6 +61,7 @@ BASE_TIME = 1_700_000_000.0
 SETTING_ENV_NAMES = [f"{sg.ENV_PREFIX}{name.upper()}" for name in (*sg.SCHEDULED_NAMES, "config_file_path")]
 TASK_ID = "tid"
 IGNORED_CALL_TIME = datetime(2001, 1, 1, 12, 0, 0)
+SAMPLE_CONFIG = Path(__file__).parent / "signal_generator_scheduled_config.toml"
 
 
 # ---------------------------------------------------------------------------
@@ -753,6 +757,20 @@ def test_layers_env_then_args_then_toml(monkeypatch, tmp_path):
     assert merged.measurement == "from_env"
 
 
+def test_shipped_sample_config_overrides_nothing(monkeypatch):
+    monkeypatch.setenv(f"{sg.ENV_PREFIX}MEASUREMENT", "from_env")
+    args = {"points_per_second": "2", "tags": "host:from-args", "waveforms": "constant:value=2"}
+    assert load_settings({**args, "config_file_path": str(SAMPLE_CONFIG)}) == load_settings(args)
+
+
+def test_uncommented_sample_config_holds_the_defaults_and_valid_examples(tmp_path):
+    path = tmp_path / "cfg.toml"
+    path.write_text(re.sub(r"(?m)^#(?=[a-z\[])", "", SAMPLE_CONFIG.read_text()))
+    examples = {"target_database": "signal_db", "jitter_amplitude_seconds": 0.05, "jitter_seed": 42,
+                "gap_seed": 42, "tags": {"host": "generator-01"}}
+    assert load_settings({"config_file_path": str(path)}) == replace(load_settings(None), **examples)
+
+
 def test_every_setting_can_come_from_the_environment(monkeypatch):
     values = {
         "WAVEFORMS": '[{"type": "constant", "value": 2}]',
@@ -968,7 +986,7 @@ def test_jitter_zero_is_identical_and_unseeded_stays_within_amplitude():
 
 
 def test_jitter_preserves_strict_order_for_a_valid_config():
-    points = [(t, t * 2) for t in iter_grid(0.0, 10.0, 1.0)]
+    points = [(t, t * 2) for t in iter_grid(0.0, 10.0, points_per_second=4)]
     timestamps = [t for t, _ in apply_timestamp_jitter(points, 0.1, seed=99)]
     assert all(earlier < later for earlier, later in zip(timestamps, timestamps[1:]))
 
@@ -1082,31 +1100,72 @@ def test_resolve_gap_seed_prefers_configured_then_cached_then_generates():
 
 
 # ---------------------------------------------------------------------------
-# Grid: F1 chain, F13 stall guard
+# Grid: point k at k / points_per_second seconds of Unix time, F1
 # ---------------------------------------------------------------------------
 
 def test_grid_basic_excludes_the_start_and_resumes_without_overlap():
-    assert list(iter_grid(0.0, 3.0, 1.0)) == [1.0, 2.0, 3.0]
-    assert list(iter_grid(0.0, 0.5, 1.0)) == []
-    assert list(iter_grid(0.0, 6.0, 1.0)) == list(iter_grid(0.0, 3.0, 1.0)) + list(iter_grid(3.0, 6.0, 1.0))
+    assert list(iter_grid(0.0, 1.0, 4)) == [0.25, 0.5, 0.75, 1.0]
+    assert list(iter_grid(0.0, 0.2, 4)) == []
+    first_run = list(iter_grid(0.0, 0.6, 4))
+    assert first_run + list(iter_grid(first_run[-1], 1.0, 4)) == [0.25, 0.5, 0.75, 1.0]
 
 
-def test_f13_grid_stops_when_the_step_does_not_advance_the_time():
-    assert list(iter_grid(BASE_TIME, BASE_TIME + 1, 0.0)) == []
-    assert list(iter_grid(BASE_TIME, BASE_TIME + 1, math.inf)) == []
-    assert list(iter_grid(BASE_TIME, BASE_TIME + 1, 1e-9)) == []
-    assert count_grid_points_left(BASE_TIME, BASE_TIME + 1, 1e-9) == 0
+def test_grid_points_are_index_over_rate_wherever_the_window_starts():
+    index_at_base_time = 3 * 1_700_000_000
+    expected = [(index_at_base_time + k) / 3 for k in range(1, 7)]
+    assert list(iter_grid(BASE_TIME, BASE_TIME + 2, 3)) == expected
+    assert list(iter_grid(BASE_TIME + 0.123, BASE_TIME + 2, 3)) == expected
+    assert list(iter_grid(BASE_TIME + 0.5, BASE_TIME + 2.2, 3)) == expected[1:]
 
 
-def test_f13_grid_at_one_million_points_per_second_stays_strictly_increasing():
-    points = list(iter_grid(1.7e9, 1.7e9 + 0.001, 1e-6))
-    assert all(later > earlier for earlier, later in zip(points, points[1:]))
-    assert 1000 < len(points) < 1100
+@pytest.mark.parametrize("last_time", [BASE_TIME, BASE_TIME + 5, 1e308], ids=["now", "ahead", "far-future"])
+def test_grid_is_empty_when_last_time_is_not_before_now(last_time):
+    # The index of such a last_time is never computed: for 1e308 at this rate it would overflow.
+    assert list(iter_grid(last_time, BASE_TIME, 1_000_000)) == []
+    assert count_grid_points_left(last_time, BASE_TIME, 1_000_000) == 0
 
 
-@pytest.mark.parametrize("window, expected", [(5.0, 0), (6.0, 1), (12.0, 7)])
-def test_count_grid_points_left(window, expected):
-    assert count_grid_points_left(BASE_TIME + 5, BASE_TIME + window, 1.0) == expected
+@pytest.mark.parametrize("rate", [0.3, 3, 7, 300, 1_000_000])
+def test_grid_index_is_exact_at_and_just_before_every_grid_point(rate):
+    # floor(moment * rate) alone is one short at some points of 300/s and one over just before some of 3, 7 and 1e6/s.
+    first = grid_index(BASE_TIME, rate)
+    for index in range(first, first + 3000):
+        moment = grid_time(index, rate)
+        assert grid_index(moment, rate) == index
+        assert grid_index(math.nextafter(moment, 0), rate) == index - 1
+
+
+@pytest.mark.parametrize("now_offset, expected", [(5.5, 0), (6.0, 1), (12.0, 4)])
+def test_count_grid_points_left(now_offset, expected):
+    assert count_grid_points_left(BASE_TIME + 5, BASE_TIME + now_offset, 0.5) == expected
+
+
+@pytest.mark.parametrize("rate, window, expected", [
+    (0.3, 1000, 300), (3, 100, 300), (10, 100, 1000), (1_000_000, 1 / 64, 15_625),
+])
+def test_exact_point_count_and_increasing_times_however_the_window_is_split(rate, window, expected):
+    args = quiet_args(points_per_second=rate)
+    whole, split = FakeLocal(), FakeLocal()
+    run(whole, args, BASE_TIME, BASE_TIME + window)
+    set_last_time(split.cache, BASE_TIME)
+    for part in range(1, 8):
+        resume(split, args, BASE_TIME + window * part / 7)
+    times = written_times_ns(split)
+    assert times == written_times_ns(whole) and len(times) == expected
+    assert all(earlier < later for earlier, later in zip(times, times[1:]))
+
+
+@pytest.mark.parametrize("last_time, first_second", [
+    (BASE_TIME + 0.123, 1),
+    (BASE_TIME + 0.5, 1),
+    (math.nextafter(BASE_TIME + 1, 0), 1),
+    (BASE_TIME + 1, 2),
+], ids=["another-version", "another-rate", "one-float-step-before-a-grid-point", "grid-point-not-repeated"])
+def test_generation_continues_at_the_first_grid_point_strictly_after_last_time(last_time, first_second):
+    local = FakeLocal()
+    run(local, quiet_args(), last_time, BASE_TIME + 3.5)
+    assert written_times_ns(local) == [nominal_ns(BASE_TIME + k) for k in range(first_second, 4)]
+    assert get_last_time(local.cache) == BASE_TIME + 3
 
 
 def test_f1_low_rate_averages_the_configured_points_per_tick(clock):
@@ -1159,16 +1218,16 @@ def test_clock_behind_the_last_point_warns_and_keeps_last_time():
     assert result.written == 0 and not result.failed
 
 
-@pytest.mark.parametrize("args, last_time_offset", [
-    ({}, 0.0),
-    ({}, 0.5),
-    ({}, 1.0),
-    ({"points_per_second": 0.1}, -5.0),
-    ({"points_per_second": 0.1}, 5.0),
-], ids=["now", "half-interval", "exactly-interval", "slow-rate-window-shorter", "slow-rate-within-interval"])
-def test_no_points_without_a_clock_lag_logs_info(args, last_time_offset):
+@pytest.mark.parametrize("args, last_time_offset, now_offset", [
+    ({}, 0.0, 0.0),
+    ({}, 0.5, 0.0),
+    ({}, 1.0, 0.0),
+    ({"points_per_second": 0.1}, 1.0, 9.0),
+    ({"points_per_second": 0.1}, 5.0, 0.0),
+], ids=["now", "half-interval", "exactly-interval", "slow-rate-between-grid-points", "slow-rate-within-interval"])
+def test_no_points_without_a_clock_lag_logs_info(args, last_time_offset, now_offset):
     local = FakeLocal()
-    run(local, quiet_args(**args), BASE_TIME + last_time_offset, BASE_TIME)
+    run(local, quiet_args(**args), BASE_TIME + last_time_offset, BASE_TIME + now_offset)
     assert local.messages("info") == ["[tid] No points to generate (interval too short)"]
     assert local.messages("warn") == [] and get_last_time(local.cache) == BASE_TIME + last_time_offset
 
@@ -1280,6 +1339,49 @@ def test_current_time_is_the_unix_clock(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# One grid for every trigger: same seeds, cache reset
+# ---------------------------------------------------------------------------
+
+def drive_trigger(clock, args, first_run, period, runs):
+    """Run a trigger with its own cache: the first call initializes, each of the `runs` later calls generates."""
+    local = FakeLocal()
+    for n in range(runs + 1):
+        clock.now = first_run + n * period
+        process_scheduled_call(local, None, args)
+    return local
+
+
+def test_two_triggers_with_the_same_seeds_write_identical_rows_over_their_common_range(clock):
+    args = {
+        "points_per_second": "3",
+        "waveforms": "noise:stddev=1:seed=3 spike:probability=0.2:seed=4",
+        "jitter_seed": "5",
+        "gap_seed": "6",
+        "gap_min_duration_seconds": "2",
+        "gap_max_duration_seconds": "4",
+        "gap_min_interval_seconds": "10",
+        "gap_max_interval_seconds": "20",
+    }
+    early = drive_trigger(clock, args, BASE_TIME + 0.123, period=5, runs=40)
+    late = drive_trigger(clock, args, BASE_TIME + 35.456, period=7, runs=30)
+    starts_at, ends_at = written_times_ns(late)[0], written_times_ns(early)[-1]
+    common = [row for row in written_rows(early) if row["time"] >= starts_at]
+    assert common == [row for row in written_rows(late) if row["time"] <= ends_at]
+    # 494 grid points lie in the common range; gaps removed 102 of them.
+    assert (len(written_rows(early)), len(written_rows(late)), len(common)) == (483, 499, 392)
+
+
+def test_points_stay_on_the_same_grid_after_a_cache_reset(clock):
+    args = quiet_args(points_per_second=2)
+    before = drive_trigger(clock, args, BASE_TIME + 0.123, period=5, runs=1)
+    after = drive_trigger(clock, args, BASE_TIME + 35.777, period=5, runs=1)
+    assert written_times_ns(before) == [nominal_ns(BASE_TIME + k / 2) for k in range(1, 11)]
+    assert written_times_ns(after) == [nominal_ns(BASE_TIME + k / 2) for k in range(72, 82)]
+    # The first run stores the clock itself; only a generated point moves last_time onto the grid.
+    assert after.cache.last_time_history() == [BASE_TIME + 35.777, BASE_TIME + 40.5]
+
+
+# ---------------------------------------------------------------------------
 # Output schema and write routing
 # ---------------------------------------------------------------------------
 
@@ -1329,12 +1431,10 @@ def test_chunk_size_is_ten_thousand_and_last_time_moves_per_chunk():
     local = FakeLocal()
     args = quiet_args(points_per_second=10000)
     result = run(local, args, BASE_TIME, BASE_TIME + 2.5)
-    nominal = list(iter_grid(BASE_TIME, BASE_TIME + 2.5, 1e-4))
-    assert [len(write["rows"]) for write in local.writes] == [10000, 10000, len(nominal) - 20000]
-    assert abs(len(nominal) - 25000) <= 100  # float64 quantizes the 1e-4 step near 1.7e9
-    assert local.cache.last_time_history() == [BASE_TIME, nominal[9999], nominal[19999], nominal[-1]]
-    assert result.generated == result.written == len(nominal)
-    assert local.messages("info") == [f"[tid] Wrote {len(nominal)} points to signal.value"]
+    assert [len(write["rows"]) for write in local.writes] == [10000, 10000, 5000]
+    assert local.cache.last_time_history() == [BASE_TIME, BASE_TIME + 1, BASE_TIME + 2, BASE_TIME + 2.5]
+    assert result.generated == result.written == 25000
+    assert local.messages("info") == ["[tid] Wrote 25000 points to signal.value"]
 
 
 def test_f4_write_failure_in_the_middle_keeps_last_time_after_the_last_written_chunk(small_chunks):
@@ -1455,6 +1555,16 @@ def test_f5_cap_limits_the_points_across_chunks(small_chunks):
     run(local, quiet_args(max_points_per_run=6), BASE_TIME, BASE_TIME + 100)
     assert [len(write["rows"]) for write in local.writes] == [4, 2]
     assert local.messages("warn") == ["[tid] Backlog: 94 points behind, writing 6 per run"]
+
+
+@pytest.mark.parametrize("rate, window, points", [(0.3, 101, 30), (3, 10.2, 30), (1_000_000, 0.125, 125_000)])
+def test_f5_backlog_is_the_exact_number_of_grid_points_left(rate, window, points):
+    local = FakeLocal()
+    run(local, quiet_args(points_per_second=rate, max_points_per_run=4), BASE_TIME, BASE_TIME + window)
+    assert local.messages("warn") == [f"[tid] Backlog: {points - 4} points behind, writing 4 per run"]
+    # The next run with no cap writes exactly the announced remainder.
+    resume(local, quiet_args(points_per_second=rate), BASE_TIME + window)
+    assert len(written_rows(local)) == points
 
 
 # ---------------------------------------------------------------------------

@@ -281,8 +281,8 @@
                 "author": "InfluxData",
                 "docs_file_link": "https://github.com/influxdata/influxdb3_plugins/blob/main/influxdata/signal_generator/README.md",
                 "required_plugins": [],
-                "required_libraries": [],
-                "last_update": "2026-07-09",
+                "required_libraries": ["influxdata-plugin-utils>=0.5.0"],
+                "last_update": "2026-12-01",
                 "trigger_types_supported": ["scheduler"]
             },
             {

@@ -1,0 +1,19 @@
+manifest_schema_version = "1.3"
+
+[plugin]
+name = "sefr_classifier"
+version = "0.1.0"
+description = "Trains a SEFR classifier on labelled rows on a schedule and labels new rows as they are written. One-pass training, no hyperparameters and no extra Python packages."
+triggers = ["process_scheduled_call", "process_writes"]
+homepage = "https://arxiv.org/abs/2006.04620"
+repository = "https://github.com/influxdata/influxdb3_plugins/tree/main/hamidkm9/sefr_classifier"
+documentation = "https://github.com/influxdata/influxdb3_plugins/blob/main/hamidkm9/sefr_classifier/README.md"
+exclude = [
+  ".git/", ".venv/", "__pycache__/", "*.pyc", "tests/**",
+  ".claude/", ".vscode/", ".idea/", ".DS_Store",
+  "*.py", "!sefr_classifier.py",
+]
+
+[dependencies]
+database_version = ">=3.0.0"
+python = []

@@ -10,7 +10,9 @@ The MQTT Subscriber Plugin enables real-time ingestion of MQTT messages into Inf
 
 ## Configuration
 
-Plugin parameters may be specified as key-value pairs in the `--trigger-arguments` flag (CLI) or in the `trigger_arguments` field (API) when creating a trigger. This plugin supports TOML configuration files for complex mapping scenarios, which can be specified using the `config_file_path` parameter.
+When you create a trigger with the CLI, pass plugin settings as comma-separated `key=value` pairs to `--trigger-arguments`.
+For the HTTP API, use the `trigger_arguments` field.
+This plugin supports TOML configuration files for complex mapping scenarios, which can be specified using the `config_file_path` parameter.
 
 ### Plugin metadata
 
@@ -43,6 +45,8 @@ In TOML configuration, these parameters are placed under the `[mqtt]` section.
 
 **About `max_queue_bytes`:** Between two scheduled fires, paho's network thread buffers incoming MQTT messages in an in-memory queue inside the plugin. To protect InfluxDB from a misbehaving or malicious broker, the plugin tracks the running total of buffered payload sizes; once it would exceed `max_queue_bytes`, new messages are dropped (the existing queue is still processed normally). Drop counts are reported per-topic in the `mqtt_stats` table (`messages_dropped` field) and a summary error is logged at the end of each cycle when any drops occurred. Raise this value if you expect high-throughput bursts; lower it on memory-constrained hosts.
 
+If you set `client_id`, choose a value that is unique on your broker.
+
 ### Authentication parameters
 
 In TOML configuration, `username` and `password` are placed under the `[mqtt.auth]` section.
@@ -52,7 +56,7 @@ In TOML configuration, `username` and `password` are placed under the `[mqtt.aut
 | `username` | string | none    | MQTT broker username (required with password)   |
 | `password` | string | none    | MQTT broker password (required with username)   |
 
-**Note:** Both `username` and `password` must be provided together for authentication.
+For password authentication, provide both `username` and `password`.
 
 `allow_insecure_auth` is placed directly under the `[mqtt]` section (not `[mqtt.auth]`):
 
@@ -76,7 +80,11 @@ In TOML configuration, these parameters are placed under the `[mqtt.tls]` sectio
 | `client_cert` | string | none    | Path to client certificate for mutual TLS |
 | `client_key`  | string | none    | Path to client private key for mutual TLS |
 
-**Note:** For mutual TLS, both `client_cert` and `client_key` must be provided together.
+For mutual TLS, provide both `client_cert` and `client_key`.
+
+These paths refer to files on the server running InfluxDB, not the computer running the CLI.
+For a container deployment, make the files available inside the container.
+Passing a path as a trigger argument doesn't upload the file.
 
 ### Logging parameters
 

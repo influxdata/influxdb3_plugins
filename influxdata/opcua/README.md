@@ -31,7 +31,9 @@ Automatically discover devices and their variables by browsing the OPC UA addres
 
 ## Configuration
 
-Plugin parameters may be specified as key-value pairs in the `--trigger-arguments` flag (CLI) or in the `trigger_arguments` field (API) when creating a trigger. This plugin supports TOML configuration files for complex setups, which can be specified using the `config_file_path` parameter.
+When you create a trigger with the CLI, pass plugin settings as comma-separated `key=value` pairs to `--trigger-arguments`.
+For the HTTP API, use the `trigger_arguments` field.
+This plugin supports TOML configuration files for complex setups, which can be specified using the `config_file_path` parameter.
 
 ### Plugin metadata
 
@@ -138,7 +140,12 @@ quality_filter = ["good", "uncertain"]
 | `certificate`     | string | none             | `[opcua.security]`  | Path to client certificate (DER format). Required when `security_policy` is set.                                   |
 | `private_key`     | string | none             | `[opcua.security]`  | Path to client private key (PEM format). Required when `security_policy` is set.                                   |
 
-**Note:** When `security_policy` is set, both `certificate` and `private_key` are required. The OPC UA server must trust the client certificate.
+If you set `security_policy`, provide both a `certificate` file and a `private_key` file on the server running InfluxDB.
+The OPC UA server must trust the client certificate.
+
+These paths refer to files on the server running InfluxDB, not the computer running the CLI.
+For a container deployment, make the files available inside the container.
+Passing a path as a trigger argument doesn't upload the file.
 
 ### Advanced parameters
 
@@ -312,7 +319,7 @@ All file paths in the plugin (configuration file, certificates) follow the same 
 - **Absolute paths** (e.g., `/etc/opcua/client.der`) are used as-is
 - **Relative paths** (e.g., `certs/client.der`) are resolved from `PLUGIN_DIR` environment variable
 
-If a relative path is specified and `PLUGIN_DIR` is not set, the plugin will return an error.
+If you specify a relative path and `PLUGIN_DIR` is not set, the plugin returns an error.
 
 ### Example TOML configuration
 

@@ -12,7 +12,9 @@ The Kafka Subscriber Plugin enables real-time ingestion of Kafka messages into I
 
 ## Configuration
 
-Plugin parameters may be specified as key-value pairs in the `--trigger-arguments` flag (CLI) or in the `trigger_arguments` field (API) when creating a trigger. This plugin supports TOML configuration files for complex mapping scenarios, which can be specified using the `config_file_path` parameter.
+When you create a trigger with the CLI, pass plugin settings as comma-separated `key=value` pairs to `--trigger-arguments`.
+For the HTTP API, use the `trigger_arguments` field.
+This plugin supports TOML configuration files for complex mapping scenarios, which can be specified using the `config_file_path` parameter.
 
 ### Plugin metadata
 
@@ -303,12 +305,16 @@ See examples 11–14 in [kafka_config_example.toml](kafka_config_example.toml).
 
 ### File path resolution
 
+These paths refer to files on the server running InfluxDB, not the computer running the CLI.
+For a container deployment, make the files available inside the container.
+Passing a path as a trigger argument doesn't upload the file.
+
 All file paths in the plugin (configuration file, TLS certificates) follow the same resolution logic:
 
 - **Absolute paths** (e.g., `/etc/kafka/config.toml`) are used as-is
 - **Relative paths** (e.g., `config.toml`, `certs/ca.crt`) are resolved against the plugin directory, taken from `PLUGIN_DIR`, then `INFLUXDB3_PLUGIN_DIR`, then the parent of `VIRTUAL_ENV`
 
-If a relative path is specified and none of these can be resolved, the plugin will return an error.
+If you specify a relative path and none of these directories can be resolved, the plugin returns an error.
 
 #### Example TOML configuration
 

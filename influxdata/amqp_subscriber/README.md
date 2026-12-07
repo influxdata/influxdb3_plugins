@@ -10,7 +10,9 @@ The AMQP Subscriber Plugin enables real-time ingestion of AMQP messages (RabbitM
 
 ## Configuration
 
-Plugin parameters may be specified as key-value pairs in the `--trigger-arguments` flag (CLI) or in the `trigger_arguments` field (API) when creating a trigger. This plugin supports TOML configuration files for complex mapping scenarios, which can be specified using the `config_file_path` parameter.
+When you create a trigger with the CLI, pass plugin settings as comma-separated `key=value` pairs to `--trigger-arguments`.
+For the HTTP API, use the `trigger_arguments` field.
+This plugin supports TOML configuration files for complex mapping scenarios, which can be specified using the `config_file_path` parameter.
 
 ### Plugin metadata
 
@@ -40,6 +42,10 @@ This plugin includes a JSON metadata schema in its docstring that defines suppor
 | `username`       | string | none    | AMQP broker username. Required when `auth_mechanism` is `plain`   |
 | `password`       | string | none    | AMQP broker password. Required when `auth_mechanism` is `plain`   |
 
+With the default `auth_mechanism=plain`, provide both `username` and `password`.
+Use dedicated broker credentials for this plugin.
+Don't log the credentials.
+
 **Authentication mechanisms:**
 - `plain` - Username/password authentication (SASL PLAIN). Both `username` and `password` are required; the plugin no longer falls back to the RabbitMQ default `guest`/`guest` credentials.
 - `external` - Client TLS certificate authentication (SASL EXTERNAL). Requires `ssl_ca_cert`, `ssl_client_cert`, and `ssl_client_key`. `username`/`password` are ignored.
@@ -52,7 +58,12 @@ This plugin includes a JSON metadata schema in its docstring that defines suppor
 | `ssl_client_cert` | `[amqp.ssl]` `client_cert` | string | none    | Path to client certificate for mutual TLS                        |
 | `ssl_client_key`  | `[amqp.ssl]` `client_key`  | string | none    | Path to client private key for mutual TLS                        |
 
-**Note:** For mutual TLS, both `ssl_client_cert` and `ssl_client_key` must be provided together. SSL is automatically enabled when `ssl_ca_cert` is provided.
+For mutual TLS, provide both `ssl_client_cert` and `ssl_client_key`.
+The plugin enables SSL when you provide `ssl_ca_cert`.
+
+These paths refer to files on the server running InfluxDB, not the computer running the CLI.
+For a container deployment, make the files available inside the container.
+Passing a path as a trigger argument doesn't upload the file.
 
 ### Message handling parameters
 

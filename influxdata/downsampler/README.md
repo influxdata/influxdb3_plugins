@@ -8,7 +8,9 @@ The Downsampler Plugin enables time-based data aggregation and downsampling in I
 
 ## Configuration
 
-Plugin parameters may be specified as key-value pairs in the `--trigger-arguments` flag (CLI) or in the `trigger_arguments` field (API) when creating a trigger. Some plugins support TOML configuration files, which can be specified using the plugin's `config_file_path` parameter.
+When you create a trigger with the CLI, pass plugin settings as comma-separated `key=value` pairs to `--trigger-arguments`.
+For the HTTP API, use the `trigger_arguments` field.
+Some plugins support TOML configuration files, which can be specified using the plugin's `config_file_path` parameter.
 
 If a plugin supports multiple trigger specifications, some parameters may depend on the trigger specification that you use.
 
@@ -93,7 +95,11 @@ Each downsampled record includes three additional metadata columns:
 
 ### Scheduled downsampling
 
-Run downsampling periodically on historical data:
+Run downsampling periodically on historical data.
+Before using this example, ensure that `mydb` contains a `cpu_metrics` table with numeric `usage_user` and `usage_system` fields and data from the last six hours.
+The plugin writes hourly averages to `cpu_hourly` in the same database.
+`interval=1h` sets the aggregation interval.
+`every:1h` sets how often the plugin runs.
 
 ```bash
 influxdb3 create trigger \
@@ -103,6 +109,16 @@ influxdb3 create trigger \
   --trigger-arguments 'source_measurement=cpu_metrics,target_measurement=cpu_hourly,interval=1h,window=6h,calculations=avg,specific_fields=usage_user.usage_system' \
   cpu_hourly_downsample
 ```
+
+After the first hourly run, query the output in the same `mydb` database:
+
+```bash
+influxdb3 query --database mydb \
+  'SELECT * FROM cpu_hourly ORDER BY time DESC LIMIT 10'
+```
+
+If the output table doesn't exist or the query returns no rows, check the source fields and six-hour data window.
+An empty result alone doesn't tell you whether the trigger ran.
 
 ### On-demand downsampling
 

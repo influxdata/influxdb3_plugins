@@ -15,7 +15,8 @@ The US NWS Weather Sampler Plugin provides real-time weather data from the Natio
 
 ## Configuration
 
-Plugin parameters may be specified as key-value pairs in the `--trigger-arguments` flag (CLI) or in the `trigger_arguments` field (API) when creating a trigger.
+When you create a trigger with the CLI, pass plugin settings as comma-separated `key=value` pairs to `--trigger-arguments`.
+For the HTTP API, use the `trigger_arguments` field.
 
 If a plugin supports multiple trigger specifications, some parameters may depend on the trigger specification that you use.
 
@@ -38,7 +39,9 @@ This plugin includes a JSON metadata schema in its docstring that defines suppor
 | `use_data_timestamp`  | boolean | true                       | Use timestamp from weather observation data instead of current time when writing data                                                                                                     |
 | `enable_full_logging` | boolean | false                      | When `true`, full exception messages are written to logs. When `false` (default), only the exception type is logged, to avoid leaking sensitive values. Enable temporarily for debugging. |
 
-**Note:** Station IDs are separated by dots (`.`) in trigger arguments. Example: `stations=KSEA.KSFO.KLAX`
+The plugin has a default station list, so you can omit `--trigger-arguments` when you create the trigger.
+To select stations, separate station IDs with dots in the `stations` argument.
+For example, `stations=KSEA.KSFO.KLAX` selects those three stations.
 
 ## Software Requirements
 
@@ -76,6 +79,17 @@ influxdb3 create trigger \
 # Enable the trigger
 influxdb3 enable trigger --database weather_demo nws_weather_trigger
 ```
+
+After the first scheduled fetch, query the output in the same `weather_demo` database:
+
+```bash
+influxdb3 query --database weather_demo \
+  'SELECT * FROM weather_observations ORDER BY time DESC LIMIT 10'
+```
+
+Check for observations from the configured stations.
+Observation timestamps can precede the fetch time.
+An absent output table or an empty result alone doesn't tell you whether the trigger ran.
 
 ## Example usage
 

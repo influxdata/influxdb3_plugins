@@ -8,7 +8,9 @@ The Basic Transformation Plugin enables real-time and scheduled transformation o
 
 ## Configuration
 
-Plugin parameters may be specified as key-value pairs in the `--trigger-arguments` flag (CLI) or in the `trigger_arguments` field (API) when creating a trigger. Some plugins support TOML configuration files, which can be specified using the plugin's `config_file_path` parameter.
+When you create a trigger with the CLI, pass plugin settings as comma-separated `key=value` pairs to `--trigger-arguments`.
+For the HTTP API, use the `trigger_arguments` field.
+Some plugins support TOML configuration files, which can be specified using the plugin's `config_file_path` parameter.
 
 If a plugin supports multiple trigger specifications, some parameters may depend on the trigger specification that you use.
 
@@ -91,16 +93,30 @@ The plugin assumes that the table schema is already defined in the database, as 
 
 ### Scheduled transformation
 
-Run transformations periodically on historical data:
+Run transformations periodically on historical data.
+Before using this example, ensure that `mydb` contains a `temperature` table with a numeric `temp` field in degrees Celsius and data from the last 24 hours.
+The source schema must already contain the fields and tags the plugin reads.
+The plugin converts the values to degrees Fahrenheit.
+Set `target_database=mydb` to write the results to `temperature_normalized` in the example database.
 
 ```bash
 influxdb3 create trigger \
   --database mydb \
   --path "gh:influxdata/basic_transformation/basic_transformation.py" \
   --trigger-spec "every:1h" \
-  --trigger-arguments 'measurement=temperature,window=24h,target_measurement=temperature_normalized,names_transformations=temp:"snake",values_transformations=temp:"convert_degC_to_degF"' \
+  --trigger-arguments 'measurement=temperature,window=24h,target_measurement=temperature_normalized,target_database=mydb,names_transformations=temp:"snake",values_transformations=temp:"convert_degC_to_degF"' \
   hourly_temp_transform
 ```
+
+After the first hourly run, query the output in the same `mydb` database:
+
+```bash
+influxdb3 query --database mydb \
+  'SELECT * FROM temperature_normalized ORDER BY time DESC LIMIT 10'
+```
+
+Compare the transformed values with the source data.
+If no output appears, check the source schema and the 24-hour data window before checking again after the next scheduled run.
 
 ### Real-time transformation
 

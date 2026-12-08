@@ -27,7 +27,9 @@ To work with InfluxDB 3 Explorer, each plugin file must start with a docstring c
     }
   ],
   "onwrite_args_config": [],  # For onwrite type, uses same format as scheduled_args_config
-  "http_args_config": []      # For http type, uses same format as scheduled_args_config
+  "http_args_config": [],     # For http type, uses same format as scheduled_args_config
+  "http_body_config": [],     # For http type: keys of the JSON request body, same format
+  "http_headers_config": []   # For http type: request headers that are not settings (credentials), same format
 }
 """
 ```
@@ -37,14 +39,28 @@ To work with InfluxDB 3 Explorer, each plugin file must start with a docstring c
 - **plugin_type**: At a minimum, this field must be defined. It specifies which trigger types the plugin supports.
 - **\*_args_config**: The configuration arrays (`http_args_config`, `onwrite_args_config`, and `scheduled_args_config`) can be omitted if the plugin does not use them.
 
+### HTTP plugins
+
+An `http` plugin describes what it accepts in up to three arrays:
+
+- **http_args_config**: Trigger arguments of the HTTP trigger only: settings, `config_file_path` and names of
+  environment variables that hold secrets. A key the plugin accepts only in a request does not belong here.
+- **http_body_config**: Required when the plugin reads a JSON request body. Lists every key the body accepts:
+  parameters of one call (such as `action`, `start`, `end`) and the settings a request may set. Never
+  `config_file_path`, environment variable names or secrets.
+- **http_headers_config**: Only headers that carry credentials or other values that are not settings (for example
+  `Source-Token`). Headers that override a setting are not listed; the README describes them.
+
 ### Argument Configuration
 
-Each argument in the `*_args_config` arrays must include:
+Each argument in the `*_config` arrays must include:
 
 - **name**: The argument name
-- **example**: An example value
+- **example**: An example value. For an argument with a fixed default, use the default value; without a default, or
+  with a default derived from another setting, use a realistic value
 - **description**: A clear description of the argument's purpose
-- **required**: Boolean indicating whether the argument is mandatory
+- **required**: Boolean indicating whether the argument is mandatory. A setting that another source (trigger
+  arguments, a TOML file, environment variables or the request) can supply is `false`
 
 **Important**: The header structure must comply with valid JSON format.
 

@@ -1,0 +1,53 @@
+# Scheduled SQL: configuration for the HTTP trigger
+# Reference this file with `--trigger-arguments config_file_path=scheduled_sql_http_config.toml`.
+# The path may be absolute or relative to the plugin directory and must name a .toml file; the file is read on every request.
+# Every key is commented out: an active key overrides the same key passed as a trigger argument or an environment
+# variable (INFLUXDB3_SCHEDULED_SQL_<SETTING>). Uncomment only the keys you set here and leave the rest to the other sources.
+# An unknown key is an error, and so are the settings of the scheduled
+# trigger (raise_on_failure) and config_file_path itself: it is accepted only as a trigger argument or
+# INFLUXDB3_SCHEDULED_SQL_CONFIG_FILE_PATH.
+# A request may set a setting in its JSON body, in X-Influxdb3-Scheduled-Sql-<Setting> headers or in the query string.
+# task_name, interval, timezone, query, source_database, target_database, target_table and tag_columns may be left out here
+# and sent in the request, but a request cannot change one that is set here, in the trigger arguments or in the environment.
+# Durations are a whole number with a unit: us, ms, s, min, h, d or w (1min, not 1m).
+
+########## Required once all layers are merged ##########
+# Identifier of the task: the task tag of every history row and the key of the checkpoint. At most 128 characters, no line breaks.
+# Use the same name as the scheduled trigger of this task, and create both triggers in one database, to share the checkpoint
+#task_name = "requests_per_minute"
+# SQL run once per window. It must contain $start and $end, which are bound to the window bounds (RFC 3339 UTC strings).
+# The query restricts time to [$start, $end) itself. The result needs a column named time.
+# Left out here, a request can send any SQL, which then runs with the plugin's rights
+#query = '''
+#SELECT date_bin(INTERVAL '1 minute', time) AS time, host, count(*) AS n
+#FROM requests
+#WHERE time >= $start AND time < $end
+#GROUP BY 1, host
+#'''
+# Window step. Boundaries are multiples of it from 1970-01-01 UTC. A whole number of seconds, at most 213503d; with a timezone other than UTC, a whole number of days
+#interval = "1min"
+# Table the result rows are written to. Not "scheduled_sql_runs", no line breaks, no leading "#", no backslash
+#target_table = "requests_per_minute"
+
+########## Optional parameters ##########
+# Database the result rows are written to. Default: the trigger's database
+#target_database = "analytics"
+# Database the query reads from (InfluxDB 3.10.0 or later). Default: the trigger's database
+#source_database = "metrics"
+# Result columns written as tags; every other column is a field. A list here and in the JSON body, a space-separated string in trigger arguments, headers and the query string. Default: none
+#tag_columns = ["host"]
+# How long to wait for late data. At least 2s, at most 213503d. Default: "1min"
+#offset = "1min"
+# Longest span processed by one query: a multiple of interval, at least interval, at most 213503d. Default: the value of interval
+#chunk_size = "1min"
+# Most chunks processed by one request, 1 to 1000. Default: 24
+#max_chunks_per_run = 24
+# Most result rows per chunk, 1 to 1000000. Default: 100000
+#max_rows = 100000
+# How far back the history is searched for the checkpoint: at least twice interval, at most 213503d. Default: the larger of "2d" and twice interval
+#checkpoint_lookback = "2d"
+# What to do when no chunk succeeded within checkpoint_lookback: "last_interval" processes the last complete interval
+# and warns; "fail" refuses the run unless there is no history at all. Default: "last_interval"
+#on_stale_checkpoint = "last_interval"
+# IANA time zone whose local midnight starts a window; a zone other than UTC needs an interval of whole days. Default: "UTC"
+#timezone = "UTC"

@@ -1,0 +1,2 @@
+influxdata-plugin-utils>=0.6.0
+tzdata

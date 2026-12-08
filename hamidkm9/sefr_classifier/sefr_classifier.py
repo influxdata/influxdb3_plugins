@@ -33,6 +33,12 @@
             "required": false
         },
         {
+            "name": "allow_missing_classes",
+            "example": "false",
+            "description": "If true, a new model replaces the previous one even when a class of the previous model has no rows in the window. Defaults to false, which keeps the previous model.",
+            "required": false
+        },
+        {
             "name": "dry_run",
             "example": "false",
             "description": "If true, trains and logs the result without storing the model. Defaults to false.",
@@ -55,7 +61,7 @@
         {
             "name": "tags",
             "example": "machine site",
-            "description": "Space-separated columns to copy from each row to its prediction as tags.",
+            "description": "Space-separated columns to copy from each row to its prediction as tags. Defaults to all tag columns of the source table.",
             "required": false
         },
         {
@@ -69,13 +75,26 @@
 """
 
 import json
+import math
 import re
+import time
 import uuid
+from datetime import datetime, timezone
 
 MODEL_TABLE = "sefr_models"
+# How long a write trigger keeps a model (and a table's tag list) before it reads
+# them again, so it picks up a retrained model within a minute.
+CACHE_TTL_SECONDS = 60
+# The newest fifth of the window is held out to measure accuracy on unseen rows.
+HOLDOUT_FRACTION = 0.2
+# At most this many held-out rows are read back to measure the accuracy.
+HOLDOUT_ROWS = 10_000
+TAG_TYPE = "Dictionary(Int32, Utf8)"
+NUMERIC_TYPES = ("Int64", "UInt64", "Float64")
+
 _NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_.\-]*$")
 _WINDOW = re.compile(r"^(\d+)\s*(s|m|h|d|w)$")
-_UNITS = {"s": "seconds", "m": "minutes", "h": "hours", "d": "days", "w": "weeks"}
+_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
 
 
 # SEFR itself: https://arxiv.org/abs/2006.04620
@@ -83,33 +102,67 @@ _UNITS = {"s": "seconds", "m": "minutes", "h": "hours", "d": "days", "w": "weeks
 # Every feature is min-max scaled to [0, 1]. For one class against the rest, with p
 # and n the feature's mean over the class and over the other rows, the weight is
 # (p - n) / (p + n). The threshold is the average of the two mean scores, each
-# weighted by the size of the other group. All of this comes from per-class sums,
-# so training reads the rows once.
+# weighted by the size of the other group. Because the score is linear, the mean
+# scores are the scores of the mean vectors, so the whole model comes from
+# per-class counts, sums, minimums and maximums. The plugin gets those from one
+# GROUP BY query and never loads the training rows.
 
 
-def train_sefr(rows: list, features: list, label: str) -> dict:
-    """Trains SEFR on rows (dicts) and returns the model as a plain dict."""
-    d = len(features)
-    sums: dict = {}
-    counts: dict = {}
-    lo = [float("inf")] * d
-    hi = [float("-inf")] * d
+def empty_stats(d: int) -> dict:
+    return {
+        "n": 0,
+        "sum": [0.0] * d,
+        "min": [float("inf")] * d,
+        "max": [float("-inf")] * d,
+    }
+
+
+def add_stats(a: dict, b: dict) -> dict:
+    """Combines the statistics of two groups of rows of the same class."""
+    return {
+        "n": a["n"] + b["n"],
+        "sum": [x + y for x, y in zip(a["sum"], b["sum"])],
+        "min": [min(x, y) for x, y in zip(a["min"], b["min"])],
+        "max": [max(x, y) for x, y in zip(a["max"], b["max"])],
+    }
+
+
+def merge_class_stats(*parts: dict) -> dict:
+    """Merges several {class: stats} dicts into one."""
+    merged: dict = {}
+    for part in parts:
+        for c, s in part.items():
+            merged[c] = add_stats(merged[c], s) if c in merged else s
+    return merged
+
+
+def stats_from_rows(rows: list, features: list, label: str) -> dict:
+    """Computes {class: stats} from rows (dicts), skipping incomplete rows."""
+    stats: dict = {}
     for row in rows:
         x = feature_vector(row, features)
         y = row.get(label)
         if x is None or y is None or y == "":
             continue
-        y = str(y)
-        s = sums.setdefault(y, [0.0] * d)
-        counts[y] = counts.get(y, 0) + 1
+        s = stats.setdefault(str(y), empty_stats(len(features)))
+        s["n"] += 1
         for j, v in enumerate(x):
-            s[j] += v
-            lo[j] = min(lo[j], v)
-            hi[j] = max(hi[j], v)
+            s["sum"][j] += v
+            s["min"][j] = min(s["min"][j], v)
+            s["max"][j] = max(s["max"][j], v)
+    return stats
 
-    classes = sorted(counts)
+
+def model_from_stats(stats: dict, features: list) -> dict:
+    """Builds the SEFR model from {class: stats} and returns it as a plain dict."""
+    d = len(features)
+    classes = sorted(c for c, s in stats.items() if s["n"] > 0)
     if len(classes) < 2:
         raise ValueError(f"need rows from at least two classes, found {classes}")
+    counts = {c: stats[c]["n"] for c in classes}
+    sums = {c: stats[c]["sum"] for c in classes}
+    lo = [min(stats[c]["min"][j] for c in classes) for j in range(d)]
+    hi = [max(stats[c]["max"][j] for c in classes) for j in range(d)]
     n_total = sum(counts.values())
     span = [h - m if h > m else 1.0 for m, h in zip(lo, hi)]
     total_sum = [sum(sums[c][j] for c in classes) for j in range(d)]
@@ -138,6 +191,11 @@ def train_sefr(rows: list, features: list, label: str) -> dict:
     }
 
 
+def train_sefr(rows: list, features: list, label: str) -> dict:
+    """Trains SEFR on rows (dicts). The plugin itself trains from SQL aggregates."""
+    return model_from_stats(stats_from_rows(rows, features, label), features)
+
+
 def predict_sefr(model: dict, x: list) -> tuple:
     """Returns (label, score) for one feature vector."""
     z = [(v - m) / r for v, m, r in zip(x, model["min"], model["range"])]
@@ -152,12 +210,25 @@ def predict_sefr(model: dict, x: list) -> tuple:
     return classes[best], scores[best]
 
 
+def accuracy(model: dict, rows: list, label: str) -> tuple:
+    """Returns (accuracy, number of rows scored) of the model on rows."""
+    correct = scored = 0
+    for row in rows:
+        x = feature_vector(row, model["features"])
+        y = row.get(label)
+        if x is None or y is None or y == "":
+            continue
+        scored += 1
+        correct += predict_sefr(model, x)[0] == str(y)
+    return (correct / scored if scored else None), scored
+
+
 def feature_vector(row: dict, features: list) -> list | None:
     """Reads the features of a row as floats, or None if one is missing."""
     x = []
     for name in features:
         v = row.get(name)
-        if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v:
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or math.isnan(v):
             return None
         x.append(float(v))
     return x
@@ -171,25 +242,117 @@ def parse_names(value: str | None, what: str) -> list:
     return names
 
 
-def parse_window(value: str | None) -> str:
+def parse_window(value: str | None) -> int:
+    """Returns the window length in seconds."""
     match = _WINDOW.match((value or "1d").strip())
-    if not match:
+    if not match or int(match.group(1)) == 0:
         raise ValueError(f"invalid window {value!r}, use for example 30m, 24h or 7d")
-    return f"{match.group(1)} {_UNITS[match.group(2)]}"
+    return int(match.group(1)) * _SECONDS[match.group(2)]
 
 
 def is_true(value: str | None) -> bool:
     return str(value).strip().lower() in ("true", "1", "yes")
 
 
-def cache_key(model_name: str) -> str:
-    return f"sefr_classifier:{model_name}"
+def sql_time(ns: int) -> str:
+    """Formats a nanosecond timestamp as an RFC 3339 literal for SQL."""
+    dt = datetime.fromtimestamp(ns // 1_000_000_000, tz=timezone.utc)
+    return f"'{dt:%Y-%m-%dT%H:%M:%S}.{ns % 1_000_000_000:09d}Z'"
+
+
+def table_schema(influxdb3_local, table: str) -> dict:
+    """Returns {column: data type} for a table of the trigger's database."""
+    rows = influxdb3_local.query(
+        "SELECT column_name, data_type FROM information_schema.columns "
+        "WHERE table_name = $table",
+        {"table": table},
+    )
+    return {r["column_name"]: r["data_type"] for r in rows}
+
+
+def check_columns(schema: dict, table: str, features: list, label: str) -> None:
+    """Checks the training columns against the table schema."""
+    if not schema:
+        raise ValueError(f"table {table!r} does not exist or has no columns")
+    if len(set(features)) != len(features):
+        raise ValueError(f"features must not repeat a name: {' '.join(features)}")
+    if label in features:
+        raise ValueError(f"the label {label!r} cannot also be a feature")
+    for name in features:
+        if name not in schema:
+            raise ValueError(f"feature {name!r} is not a column of {table!r}")
+        if schema[name] not in NUMERIC_TYPES:
+            kind = "a tag" if schema[name] == TAG_TYPE else f"of type {schema[name]}"
+            raise ValueError(
+                f"feature {name!r} of {table!r} is {kind}, not a numeric field"
+            )
+    if label not in schema:
+        raise ValueError(f"label {label!r} is not a column of {table!r}")
+
+
+def class_stats(influxdb3_local, table, features, label, start, split) -> tuple:
+    """Gets per-class statistics with one GROUP BY query.
+
+    Returns two {class: stats} dicts, for the rows before split and from split on.
+    """
+    parts = []
+    for j, f in enumerate(features):
+        parts += [f'sum("{f}") AS s{j}', f'min("{f}") AS lo{j}', f'max("{f}") AS hi{j}']
+    not_null = "".join(f' AND "{f}" IS NOT NULL' for f in features)
+    query = (
+        f'SELECT CAST("{label}" AS VARCHAR) AS label, '
+        f"CASE WHEN time >= {split} THEN 1 ELSE 0 END AS recent, "
+        f"count(*) AS n, {', '.join(parts)} "
+        f'FROM "{table}" WHERE time >= {start} AND "{label}" IS NOT NULL{not_null} '
+        "GROUP BY 1, 2"
+    )
+    older: dict = {}
+    recent: dict = {}
+    for row in influxdb3_local.query(query):
+        if row["label"] in (None, ""):
+            continue
+        stats = {
+            "n": int(row["n"]),
+            "sum": [float(row[f"s{j}"]) for j in range(len(features))],
+            "min": [float(row[f"lo{j}"]) for j in range(len(features))],
+            "max": [float(row[f"hi{j}"]) for j in range(len(features))],
+        }
+        (recent if row["recent"] else older)[row["label"]] = stats
+    return older, recent
+
+
+def latest_model(influxdb3_local, model_name: str) -> dict | None:
+    """Reads the newest model stored under model_name, or None."""
+    if not table_schema(influxdb3_local, MODEL_TABLE):
+        return None  # Nothing has been trained in this database yet.
+    rows = influxdb3_local.query(
+        f'SELECT model_json FROM "{MODEL_TABLE}" WHERE model = $model '
+        "ORDER BY time DESC LIMIT 1",
+        {"model": model_name},
+    )
+    return json.loads(rows[0]["model_json"]) if rows else None
+
+
+class BatchLines:
+    """Several LineBuilders sent in one write_sync call."""
+
+    def __init__(self, lines: list):
+        self.lines = lines
+
+    def build(self) -> str:
+        return "\n".join(str(line.build()) for line in self.lines)
 
 
 def process_scheduled_call(influxdb3_local, call_time, args: dict | None = None):
     """Trains a model on the labelled rows of the last window and stores it."""
     task_id = str(uuid.uuid4())
-    args = args or {}
+    try:
+        train(influxdb3_local, args or {}, task_id)
+    except Exception as e:
+        influxdb3_local.error(f"[{task_id}] Training failed: {e}")
+
+
+def train(influxdb3_local, args: dict, task_id: str) -> None:
     try:
         table = parse_names(args.get("table"), "table")
         features = parse_names(args.get("features"), "feature")
@@ -198,76 +361,113 @@ def process_scheduled_call(influxdb3_local, call_time, args: dict | None = None)
             raise ValueError("table, features and label are required")
         table, label = table[0], label[0]
         model_name = args.get("model_name") or table
-        interval = parse_window(args.get("window"))
+        window = parse_window(args.get("window"))
+        check_columns(table_schema(influxdb3_local, table), table, features, label)
     except ValueError as e:
         influxdb3_local.error(f"[{task_id}] {e}")
         return
 
-    columns = ", ".join(f'"{c}"' for c in [*features, label])
-    query = (
-        f'SELECT {columns} FROM "{table}" '
-        f"WHERE time >= now() - INTERVAL '{interval}' AND \"{label}\" IS NOT NULL"
-    )
-    try:
-        rows = influxdb3_local.query(query)
-        model = train_sefr(rows, features, label)
-    except Exception as e:
-        influxdb3_local.error(f"[{task_id}] Training on {table} failed: {e}")
-        return
+    now = time.time_ns()
+    start = sql_time(now - window * 1_000_000_000)
+    split = sql_time(now - int(window * HOLDOUT_FRACTION * 1_000_000_000))
+    older, recent = class_stats(influxdb3_local, table, features, label, start, split)
+    model = model_from_stats(merge_class_stats(older, recent), features)
 
-    correct = 0
-    for row in rows:
-        x = feature_vector(row, features)
-        if x is not None and row.get(label) not in (None, ""):
-            correct += predict_sefr(model, x)[0] == str(row[label])
-    accuracy = correct / model["samples"]
+    # Accuracy on unseen rows: train on the older part of the window only and
+    # score the newest part. The stored model is trained on the whole window.
+    holdout, scored = None, 0
+    if len(older) >= 2 and recent:
+        columns = ", ".join(f'"{c}"' for c in [*features, label])
+        not_null = "".join(f' AND "{f}" IS NOT NULL' for f in features)
+        rows = influxdb3_local.query(
+            f'SELECT {columns} FROM "{table}" WHERE time >= {split} '
+            f'AND "{label}" IS NOT NULL{not_null} LIMIT {HOLDOUT_ROWS}'
+        )
+        holdout, scored = accuracy(model_from_stats(older, features), rows, label)
+    measured = (
+        f"accuracy {holdout:.3f} on {scored} held-out rows"
+        if holdout is not None
+        else "no held-out accuracy (the newest fifth of the window or the rest of it "
+        "is missing a class)"
+    )
     influxdb3_local.info(
         f"[{task_id}] Trained {model_name} on {model['samples']} rows, "
-        f"{len(model['classes'])} classes, training accuracy {accuracy:.3f}"
+        f"classes {', '.join(model['classes'])}, {measured}"
     )
+
+    previous = latest_model(influxdb3_local, model_name)
+    if previous is not None:
+        missing = sorted(set(previous["classes"]) - set(model["classes"]))
+        added = sorted(set(model["classes"]) - set(previous["classes"]))
+        if added:
+            influxdb3_local.info(f"[{task_id}] New classes in {model_name}: {added}")
+        if missing:
+            if not is_true(args.get("allow_missing_classes")):
+                influxdb3_local.warn(
+                    f"[{task_id}] Classes {missing} of {model_name} have no rows in "
+                    "the window, keeping the previous model "
+                    "(set allow_missing_classes=true to replace it anyway)"
+                )
+                return
+            influxdb3_local.warn(
+                f"[{task_id}] Classes {missing} of {model_name} have no rows in the "
+                "window and are dropped from the new model"
+            )
+
     if is_true(args.get("dry_run")):
         return
-
-    influxdb3_local.cache.put(cache_key(model_name), model, use_global=True)
     line = (
         LineBuilder(MODEL_TABLE)  # noqa: F821 - provided by the processing engine
         .tag("model", model_name)
         .string_field("model_json", json.dumps(model))
         .int64_field("samples", model["samples"])
         .int64_field("classes", len(model["classes"]))
-        .float64_field("train_accuracy", accuracy)
+        .int64_field("holdout_rows", scored)
     )
-    influxdb3_local.write(line)
+    if holdout is not None:
+        line.float64_field("holdout_accuracy", holdout)
+    try:
+        influxdb3_local.write_sync(line, no_sync=False)
+    except Exception as e:
+        influxdb3_local.error(f"[{task_id}] Could not store {model_name}: {e}")
 
 
-def load_model(influxdb3_local, model_name: str) -> dict | None:
-    """Gets the model from the cache, or the latest one written to sefr_models."""
-    model = influxdb3_local.cache.get(cache_key(model_name), use_global=True)
-    if model is not None:
-        return model
-    rows = influxdb3_local.query(
-        f'SELECT model_json FROM "{MODEL_TABLE}" WHERE model = $model '
-        "ORDER BY time DESC LIMIT 1",
-        {"model": model_name},
-    )
-    if not rows:
-        return None
-    model = json.loads(rows[0]["model_json"])
-    influxdb3_local.cache.put(cache_key(model_name), model, use_global=True)
-    return model
+def cached(influxdb3_local, key: str, load):
+    """Returns the trigger-cached value for key, calling load() when it expired."""
+    value = influxdb3_local.cache.get(key)
+    if value is None:
+        value = load()
+        if value is not None:
+            influxdb3_local.cache.put(key, value, ttl=CACHE_TTL_SECONDS)
+    return value
+
+
+def tag_columns(influxdb3_local, table: str) -> list:
+    schema = table_schema(influxdb3_local, table)
+    return sorted(name for name, data_type in schema.items() if data_type == TAG_TYPE)
 
 
 def process_writes(influxdb3_local, table_batches: list, args: dict | None = None):
     """Labels each new row with the model's prediction."""
     task_id = str(uuid.uuid4())
-    args = args or {}
+    try:
+        predict(influxdb3_local, table_batches, args or {}, task_id)
+    except Exception as e:
+        influxdb3_local.error(f"[{task_id}] Prediction failed: {e}")
+
+
+def predict(influxdb3_local, table_batches: list, args: dict, task_id: str) -> None:
     model_name = args.get("model_name")
     if not model_name:
         influxdb3_local.error(f"[{task_id}] model_name is required")
         return
     try:
-        tags = parse_names(args.get("tags"), "tag")
-        model = load_model(influxdb3_local, model_name)
+        tags = parse_names(args.get("tags"), "tag") if args.get("tags") else None
+        model = cached(
+            influxdb3_local,
+            f"model:{model_name}",
+            lambda: latest_model(influxdb3_local, model_name),
+        )
     except Exception as e:
         influxdb3_local.error(f"[{task_id}] Could not load model {model_name}: {e}")
         return
@@ -283,22 +483,43 @@ def process_writes(influxdb3_local, table_batches: list, args: dict | None = Non
         # Never predict on our own output, or an all_tables trigger would feed itself.
         if source in (target, MODEL_TABLE) or source.endswith("_predictions"):
             continue
-        for row in batch["rows"]:
-            x = feature_vector(row, model["features"])
-            if x is None:
-                continue
-            predicted, score = predict_sefr(model, x)
-            if dry_run:
-                influxdb3_local.info(f"[{task_id}] {source}: {predicted} ({score:.3f})")
-                continue
-            line = LineBuilder(target)  # noqa: F821 - provided by the processing engine
-            for tag in tags:
-                if row.get(tag) not in (None, ""):
-                    line.tag(tag, str(row[tag]))
-            line.string_field("predicted", predicted).float64_field("score", score)
-            if "time" in row:
-                line.time_ns(row["time"])
-            influxdb3_local.write(line)
-            written += 1
+        try:
+            written += predict_batch(
+                influxdb3_local, model, batch, target, tags, dry_run, task_id
+            )
+        except Exception as e:
+            influxdb3_local.error(
+                f"[{task_id}] Predicting rows of {source} failed: {e}"
+            )
     if written:
         influxdb3_local.info(f"[{task_id}] Wrote {written} predictions")
+
+
+def predict_batch(influxdb3_local, model, batch, target, tags, dry_run, task_id) -> int:
+    source = batch["table_name"]
+    if tags is None:
+        tags = cached(
+            influxdb3_local,
+            f"tags:{source}",
+            lambda: tag_columns(influxdb3_local, source),
+        )
+    lines = []
+    for row in batch["rows"]:
+        x = feature_vector(row, model["features"])
+        if x is None:
+            continue
+        predicted, score = predict_sefr(model, x)
+        if dry_run:
+            influxdb3_local.info(f"[{task_id}] {source}: {predicted} ({score:.3f})")
+            continue
+        line = LineBuilder(target)  # noqa: F821 - provided by the processing engine
+        for tag in tags:
+            if row.get(tag) not in (None, ""):
+                line.tag(tag, str(row[tag]))
+        line.string_field("predicted", predicted).float64_field("score", score)
+        if "time" in row:
+            line.time_ns(row["time"])
+        lines.append(line)
+    if lines:
+        influxdb3_local.write_sync(BatchLines(lines), no_sync=True)
+    return len(lines)

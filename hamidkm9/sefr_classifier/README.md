@@ -21,31 +21,34 @@ This metadata enables the [InfluxDB 3 Explorer](https://docs.influxdata.com/infl
 
 ### Scheduled trigger parameters (training)
 
-| Parameter    | Type    | Default        | Description                                                                         |
-|--------------|---------|----------------|-------------------------------------------------------------------------------------|
-| `table`      | string  | required       | Table that holds the labelled training rows                                         |
-| `features`   | string  | required       | Space-separated numeric fields to learn from, for example `vibration temperature`   |
-| `label`      | string  | required       | Tag or field that holds the class of each row; rows where it is empty are skipped   |
-| `window`     | string  | `1d`           | How far back to read training rows: a number and a unit (`s`, `m`, `h`, `d` or `w`) |
-| `model_name` | string  | the table name | Name the model is stored under, so the write trigger can find it                    |
-| `dry_run`    | boolean | `false`        | If `true`, trains and logs the result without storing the model                     |
+| Parameter               | Type    | Default        | Description                                                                                   |
+|-------------------------|---------|----------------|-----------------------------------------------------------------------------------------------|
+| `table`                 | string  | required       | Table that holds the labelled training rows                                                   |
+| `features`              | string  | required       | Space-separated numeric fields to learn from, for example `vibration temperature`             |
+| `label`                 | string  | required       | Tag or field that holds the class of each row; rows where it is empty are skipped             |
+| `window`                | string  | `1d`           | How far back to read training rows: a number and a unit (`s`, `m`, `h`, `d` or `w`)           |
+| `model_name`            | string  | the table name | Name the model is stored under, so the write trigger can find it                              |
+| `allow_missing_classes` | boolean | `false`        | If `true`, replaces the previous model even when one of its classes has no rows in the window |
+| `dry_run`               | boolean | `false`        | If `true`, trains and logs the result without storing the model                               |
 
 ### Data write trigger parameters (prediction)
 
-| Parameter      | Type    | Default                      | Description                                                     |
-|----------------|---------|------------------------------|-----------------------------------------------------------------|
-| `model_name`   | string  | required                     | Model to predict with, as trained by the scheduled trigger      |
-| `target_table` | string  | `<source table>_predictions` | Table to write predictions to                                   |
-| `tags`         | string  | none                         | Space-separated columns to copy from each row to its prediction |
-| `dry_run`      | boolean | `false`                      | If `true`, logs predictions without writing them                |
+| Parameter      | Type    | Default                             | Description                                                     |
+|----------------|---------|-------------------------------------|-----------------------------------------------------------------|
+| `model_name`   | string  | required                            | Model to predict with, as trained by the scheduled trigger      |
+| `target_table` | string  | `<source table>_predictions`        | Table to write predictions to                                   |
+| `tags`         | string  | all tag columns of the source table | Space-separated columns to copy from each row to its prediction |
+| `dry_run`      | boolean | `false`                             | If `true`, logs predictions without writing them                |
 
 ## Data requirements
 
 - The training table needs at least two classes in the `label` column within the window.
-- Feature columns must be numeric fields.
-  Rows with a missing or non-numeric feature are skipped, both in training and in prediction.
+- Feature columns must be numeric fields (integer or float), each named once, and different from the label.
+  The plugin checks this against the table schema before training and names the column that does not fit.
+- Rows with a missing feature are skipped, both in training and in prediction.
 - The label can be a tag or a field.
   Predictions are always written as a string field.
+- The scheduled trigger and the write trigger must run in the same database, because the model is stored in that database.
 
 ## How it works
 
@@ -54,17 +57,31 @@ For each class, it compares the average of each feature in that class with the a
 The weight is `(p - n) / (p + n)`, so it always lies between -1 and 1, and the threshold sits between the two groups' average scores.
 With more than two classes there is one weight vector per class, and the class with the highest score wins.
 
-Because the model only needs per-class sums, counts and the minimum and maximum of each feature, training reads each row once.
-Training on a few hundred thousand rows is fast, and a prediction is one short dot product per class.
+The model only needs the count, sum, minimum and maximum of each feature per class.
+The plugin gets these from a single `GROUP BY` query, so the training rows are never loaded into Python, and the plugin's memory use does not grow with the size of the window.
 
-The trained model is stored in two places:
+### Accuracy
 
-- the processing engine's global cache, where the write trigger reads it
-- a `sefr_models` table, one row per training run, so the model survives a restart and you can see its history
+The accuracy in the log and in `sefr_models` is measured on rows the model has not seen.
+The plugin trains a second model on the older 80% of the window and scores it on the newest 20%, reading at most 10,000 of those rows.
+The model it stores is still trained on the whole window.
+If the newest 20% is empty, or the older part has fewer than two classes, no accuracy is reported.
+
+### Where the model is stored
+
+Each training run writes one row to the `sefr_models` table of the trigger's database, so you can see the model's history.
+The write trigger reads the newest row for its `model_name` and keeps it in its own cache for 60 seconds, so a retrained model is used within a minute.
+
+### When a class goes missing
+
+If a class of the previous model, such as a rare `fault`, has no rows in the window, the plugin logs a warning and keeps the previous model.
+Otherwise that class would disappear from the predictions until it shows up in the window again.
+Set `allow_missing_classes=true` to replace the model anyway.
+New classes are added to the model and logged.
 
 ## Installation steps
 
-1. Start InfluxDB 3 with the Processing Engine enabled (`--plugin-dir /path/to/plugins`):
+1. Start InfluxDB 3.8.2 or later with the Processing Engine enabled (`--plugin-dir /path/to/plugins`):
 
    ```bash
    influxdb3 serve \
@@ -100,7 +117,7 @@ influxdb3 create trigger \
   --database factory \
   --path "gh:hamidkm9/sefr_classifier/sefr_classifier.py" \
   --trigger-spec "table:pump" \
-  --trigger-arguments 'model_name=pump_state,tags=machine' \
+  --trigger-arguments 'model_name=pump_state' \
   sefr_predict
 ```
 
@@ -108,7 +125,8 @@ influxdb3 create trigger \
 
 ### Example 1: Learn pump states and label new readings
 
-This example trains on 300 readings labelled `idle`, `run` or `fault`, then labels three new readings that have no label.
+This example trains on 300 readings from the last seven days, labelled `idle`, `run` or `fault`.
+Then it labels three new readings that have no label and were written at the same time.
 
 ```bash
 # Labelled training data (the state tag is the label)
@@ -120,9 +138,9 @@ influxdb3 write \
 # After the scheduled trigger has run, check the model
 influxdb3 query \
   --database factory \
-  "SELECT model, samples, classes, train_accuracy FROM sefr_models"
+  "SELECT model, samples, classes, holdout_rows, holdout_accuracy FROM sefr_models"
 
-# New readings without a label
+# New readings without a label, written together so they share a timestamp
 influxdb3 write \
   --database factory \
   "pump,machine=p1 vibration=0.25,temperature=31.0,current=0.6
@@ -132,7 +150,7 @@ pump,machine=p3 vibration=6.3,temperature=77.0,current=12.4"
 # Read the predictions
 influxdb3 query \
   --database factory \
-  "SELECT machine, predicted, score FROM pump_predictions ORDER BY machine"
+  "SELECT machine, predicted, round(score, 3) AS score FROM pump_predictions ORDER BY machine"
 ```
 
 ### Expected output
@@ -140,9 +158,9 @@ influxdb3 query \
 The model:
 
 ```text
-model      | samples | classes | train_accuracy
------------|---------|---------|---------------
-pump_state | 300     | 3       | 0.957
+model      | samples | classes | holdout_rows | holdout_accuracy
+-----------|---------|---------|--------------|-----------------
+pump_state | 300     | 3       | 60           | 0.917
 ```
 
 The predictions:
@@ -150,17 +168,18 @@ The predictions:
 ```text
 machine | predicted | score
 --------|-----------|------
-p1      | idle      | 0.241
-p2      | run       | 0.001
-p3      | fault     | 0.214
+p1      | idle      | 0.28
+p2      | run       | 0.009
+p3      | fault     | 0.184
 ```
 
+The `machine` tag is copied to each prediction, so readings from different machines with the same timestamp stay separate.
 The score is the winning class's `w . x - b`.
 A score near zero, like `p2` here, means the reading sits close to the boundary between classes.
 
 ### Example 2: Check a model before using it
 
-Set `dry_run=true` on the scheduled trigger to see the training accuracy in the logs without storing a model:
+Set `dry_run=true` on the scheduled trigger to see the accuracy in the logs without storing a model:
 
 ```bash
 influxdb3 create trigger \
@@ -183,14 +202,15 @@ influxdb3 create trigger \
 
 #### `process_scheduled_call(influxdb3_local, call_time, args)`
 
-Reads the labelled rows of the window, trains SEFR, logs the training accuracy and stores the model in the cache and in `sefr_models`.
+Checks the columns against the table schema, reads the per-class statistics of the window with one query, trains SEFR, measures the accuracy on the newest 20% of the window, and writes the model to `sefr_models` with `write_sync`.
 
 #### `process_writes(influxdb3_local, table_batches, args)`
 
-Loads the model, from the cache or else from the latest row in `sefr_models`, and writes one prediction per new row.
+Loads the newest model from `sefr_models` (cached for 60 seconds) and writes one prediction per new row.
+Each table batch is handled on its own, so an error in one batch is logged and the others are still written.
 It never reads its own output: tables named `sefr_models` or ending in `_predictions` are skipped, so an `all_tables` trigger does not feed itself.
 
-#### `train_sefr(rows, features, label)` and `predict_sefr(model, x)`
+#### `model_from_stats(stats, features)` and `predict_sefr(model, x)`
 
 The classifier itself, in plain Python.
 
@@ -201,12 +221,22 @@ The classifier itself, in plain Python.
 #### Issue: "No model pump_state yet, skipping"
 
 **Solution**: The write trigger has nothing to predict with until the scheduled trigger has run once.
-Check that `model_name` is the same in both triggers.
+Check that `model_name` is the same in both triggers and that both triggers use the same database.
 
 #### Issue: "need rows from at least two classes"
 
 **Solution**: The window holds only one class, or the `label` column is empty.
 Widen `window` or check the label name.
+
+#### Issue: "feature 'machine' of 'pump' is a tag, not a numeric field"
+
+**Solution**: Features must be numeric fields.
+Remove the column from `features`, or use it as the `label` instead.
+
+#### Issue: "Classes ['fault'] of pump_state have no rows in the window, keeping the previous model"
+
+**Solution**: The window contains no rows of a class the previous model knew.
+Widen `window` so that it includes the rare class, or set `allow_missing_classes=true` if the class no longer exists.
 
 #### Issue: Predictions are missing for some rows
 
@@ -225,7 +255,8 @@ influxdb3 query \
 
 ### Performance considerations
 
-- Training time grows linearly with the number of rows, features and classes.
+- Training runs one aggregate query in the database and reads at most 10,000 rows back to measure the accuracy, so memory use does not depend on the size of the window.
+- Prediction is one short dot product per class for each new row.
 - SEFR is a linear model.
   If your classes cannot be separated by a straight boundary, add features that can, such as a rolling mean or a frequency band.
 

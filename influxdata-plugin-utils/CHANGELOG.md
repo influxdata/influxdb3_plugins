@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-08
+
+### Added
+
+- `introspection.get_query_tables(influxdb3_local, sql, args=None, *, database=None)`
+  returns `(tables, system_tables)`, the sorted names of the tables a query
+  reads, taken from the logical plan of `EXPLAIN FORMAT pgjson <sql>`
+  (InfluxDB 3.4+): a subquery, alias or CTE resolves to the tables it scans, a
+  recursive CTE also comes back by its own name. `tables` holds the tables of
+  the database by their catalog name, a dot included; `system_tables` holds
+  `system` and `information_schema` tables as `schema.name`
+  (`system.queries`). The table of a `last_cache(...)` / `distinct_cache(...)`
+  read, which the plan does not name, is the first argument of the call,
+  evaluated by the engine with one more query per call. `args` are the
+  `$name` parameters of the query. A query that cannot be planned, or an
+  engine older than 3.4, raises `ValueError` with the engine's error; so do a
+  plan that cannot be read and a cache read whose table cannot be found.
+
 ## [0.5.0] - 2026-09-16
 
 ### Added
@@ -222,7 +240,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `write` — `build_line`, `build_line_typed`, `add_field_with_type`,
   `write_data` (batching + retry), `BatchLines`.
 
-[Unreleased]: https://github.com/influxdata/influxdb3_plugins/compare/utils-v0.5.0...HEAD
+[Unreleased]: https://github.com/influxdata/influxdb3_plugins/compare/utils-v0.6.0...HEAD
+[0.6.0]: https://github.com/influxdata/influxdb3_plugins/compare/utils-v0.5.0...utils-v0.6.0
 [0.5.0]: https://github.com/influxdata/influxdb3_plugins/compare/utils-v0.4.0...utils-v0.5.0
 [0.4.0]: https://github.com/influxdata/influxdb3_plugins/compare/utils-v0.3.1...utils-v0.4.0
 [0.3.1]: https://github.com/influxdata/influxdb3_plugins/compare/utils-v0.3.0...utils-v0.3.1

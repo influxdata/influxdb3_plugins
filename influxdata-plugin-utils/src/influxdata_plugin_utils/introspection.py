@@ -6,6 +6,8 @@ Helpers accept an optional ``database`` argument for engines that support
 cross-database plugin queries.
 """
 
+import json
+import re
 from types import MappingProxyType
 
 from .cache import cached
@@ -16,6 +18,7 @@ __all__ = [
     "LINE_TYPES",
     "NUMERIC_LINE_TYPES",
     "get_table_names",
+    "get_query_tables",
     "get_tag_names",
     "get_field_names",
     "get_schema",
@@ -109,6 +112,190 @@ def get_table_names(
             cache_empty=False,
         )
     return producer()
+
+
+# The schema of the database's own tables; a plan omits it for an unqualified name.
+_TABLE_SCHEMA = "iox"
+
+# Table functions that read a cache; the plan names their scan "<function>()".
+_CACHE_FUNCTIONS = ("last_cache", "distinct_cache")
+
+# One SQL token by the engine's rules; a block comment can nest, so _tokens finds its end.
+_TOKEN = re.compile(
+    r"""(?P<space>\s+|--[^\n]*)
+      | (?P<comment>/\*)
+      | (?P<string>[eE]'(?:[^'\\]|\\.|'')*'?|'(?:[^']|'')*'?|\$(?P<tag>\w*)\$.*?\$(?P=tag)\$)
+      | (?P<quoted>"(?:[^"]|"")*"?|`(?:[^`]|``)*`?)
+      | (?P<word>\w+)
+      | (?P<other>.)""",
+    re.VERBOSE | re.DOTALL,
+)
+_TOKEN_KINDS = ("space", "comment", "string", "quoted", "word", "other")
+
+
+def _tokens(sql: str) -> list[tuple[str, str, int, int]]:
+    """The tokens of ``sql`` as ``(kind, text, start, end)``, without spaces and comments."""
+    tokens, position = [], 0
+    while position < len(sql):
+        match = _TOKEN.match(sql, position)
+        kind = next(name for name in _TOKEN_KINDS if match.group(name) is not None)
+        end = match.end()
+        if kind == "comment":
+            depth = 1
+            while depth and end < len(sql):
+                if sql.startswith("/*", end):
+                    depth, end = depth + 1, end + 2
+                elif sql.startswith("*/", end):
+                    depth, end = depth - 1, end + 2
+                else:
+                    end += 1
+        elif kind != "space":
+            tokens.append((kind, sql[position:end], position, end))
+        position = end
+    return tokens
+
+
+def _first_arguments(sql: str, function: str) -> list[str]:
+    """The text of the first argument of each call of the table function ``function`` in ``sql``."""
+    tokens = _tokens(sql)
+    arguments = []
+    for index, (kind, text, _, _) in enumerate(tokens[:-1]):
+        if kind != "word" or text != function or tokens[index + 1][1] != "(":
+            continue
+        # The argument ends at the first comma or closing parenthesis outside nested brackets.
+        depth, begin = 0, tokens[index + 1][3]
+        for kind, text, start, _ in tokens[index + 2 :]:
+            if kind != "other":
+                continue
+            if text in ("(", "["):
+                depth += 1
+            elif text in (")", "]") and depth:
+                depth -= 1
+            elif text in (")", ",") and not depth:
+                arguments.append(sql[begin:start])
+                break
+    return arguments
+
+
+def _scanned_tables(plans: list) -> tuple[set[str], set[str]]:
+    """The database tables and the system tables that the scans of ``plans`` read.
+
+    Raises:
+        ValueError: A plan is not the JSON that ``EXPLAIN FORMAT pgjson`` writes.
+    """
+    tables, system_tables = set(), set()
+    try:
+        for plan in plans:
+            nodes = [entry["Plan"] for entry in json.loads(plan)]
+            while nodes:
+                node = nodes.pop()
+                if node.get("Node Type") == "TableScan":
+                    schema, name = node.get("Schema"), node["Relation Name"]
+                    if schema in (None, _TABLE_SCHEMA):
+                        tables.add(name)
+                    else:
+                        system_tables.add(f"{schema}.{name}")
+                nodes.extend(node.get("Plans", []))
+    except (AttributeError, KeyError, TypeError, ValueError) as error:
+        raise ValueError(f"Cannot read the query plan: {type(error).__name__}: {error}") from error
+    return tables, system_tables
+
+
+def _cache_read_tables(influxdb3_local, sql: str, function: str, database: str | None) -> set[str]:
+    """The tables behind the scan ``<function>()`` in the plan of ``sql``.
+
+    The engine evaluates the first argument of each call: it accepts any
+    constant string expression there, such as ``'cpu'`` or ``concat('c', 'pu')``.
+    When no call names a table, the scan reads a table named ``<function>()``
+    if the database has one.
+
+    Raises:
+        ValueError: Neither a call nor the database names the table; the
+            message holds the last engine error, if any.
+    """
+    tables, error = set(), None
+    for argument in _first_arguments(sql, function):
+        query = f"SELECT arrow_cast((\n{argument}\n), 'Utf8') AS name"
+        try:
+            rows = _query(influxdb3_local, query, database=database)
+        except Exception as caught:
+            # Not a table function call, for example the column list of a CTE named like it.
+            error = caught
+            continue
+        if rows and isinstance(rows[0].get("name"), str):
+            tables.add(rows[0]["name"])
+    if tables:
+        return tables
+    scan = f"{function}()"
+    try:
+        if scan in get_table_names(influxdb3_local, database=database, use_cache=False):
+            return {scan}
+    except Exception as caught:
+        error = caught
+    reason = f": {error}" if error is not None else ""
+    raise ValueError(f"Cannot find the table the query reads through {scan}{reason}") from error
+
+
+def get_query_tables(
+    influxdb3_local,
+    sql: str,
+    args: dict | None = None,
+    *,
+    database: str | None = None,
+) -> tuple[list[str], list[str]]:
+    """Return the tables a query reads, from its logical plan.
+
+    Runs ``EXPLAIN FORMAT pgjson <sql>``, which needs InfluxDB 3.4 or later;
+    older versions cannot plan any query. A subquery, alias or CTE resolves to
+    the tables it scans; a recursive CTE also comes back by its own name.
+    ``cpu``, ``iox.cpu`` and ``public.iox.cpu`` are the same table ``cpu``.
+
+    The plan does not name the table of a ``last_cache(...)`` or
+    ``distinct_cache(...)`` read, so it is taken from the query text: the first
+    argument of the call, evaluated by the engine with one more query per call.
+    When the query reads through ``last_cache``, a ``last_cache`` call in a CTE
+    that the query does not use is listed as well; the same holds for
+    ``distinct_cache``. A table that is itself named ``last_cache()`` or
+    ``distinct_cache()`` comes back by that name.
+
+    Args:
+        influxdb3_local: The plugin runtime API.
+        sql: The query; it is planned, not run.
+        args: The ``$name`` parameters of ``sql``; values must be strings, as
+            for ``influxdb3_local.query``.
+        database: The database to plan in; default the trigger's database.
+
+    Returns:
+        ``(tables, system_tables)``, each sorted and without repeats; both
+        empty for a query without tables. ``tables`` holds the tables of the
+        database by their catalog name, a dot included (a table named
+        ``system.queries`` comes back here); ``system_tables`` holds the
+        ``system`` and ``information_schema`` tables as ``schema.name``.
+
+    Raises:
+        ValueError: The query cannot be planned (bad syntax, an unknown table
+            or column, a failed planner rule such as a type mismatch, or
+            InfluxDB older than 3.4; the message holds the engine's error), the
+            plan cannot be read, or the table of a cache read cannot be found.
+    """
+    try:
+        rows = _query(influxdb3_local, f"EXPLAIN FORMAT pgjson {sql}", args, database)
+    except Exception as error:
+        raise ValueError(f"Cannot plan the query: {error}") from error
+    plans = [row.get("plan") for row in rows if row.get("plan_type") == "logical_plan"]
+    if not plans:
+        # A failed planner rule does not raise: EXPLAIN ends with a row that holds its error.
+        reason = "no plan returned"
+        if rows:
+            reason = f"{rows[-1].get('plan_type')}: {rows[-1].get('plan')}"
+        raise ValueError(f"Cannot plan the query: {reason}")
+    tables, system_tables = _scanned_tables(plans)
+    for function in _CACHE_FUNCTIONS:
+        scan = f"{function}()"
+        if scan in tables:
+            tables.discard(scan)
+            tables |= _cache_read_tables(influxdb3_local, sql, function, database)
+    return sorted(tables), sorted(system_tables)
 
 
 def get_tag_names(

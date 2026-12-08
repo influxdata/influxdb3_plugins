@@ -1,5 +1,7 @@
 """Tests for influxdata_plugin_utils.introspection."""
 
+import json
+
 import pytest
 
 from influxdata_plugin_utils.introspection import (
@@ -9,6 +11,7 @@ from influxdata_plugin_utils.introspection import (
     TAG_DATA_TYPE,
     get_field_names,
     get_line_schema,
+    get_query_tables,
     get_schema,
     get_table_names,
     get_tag_names,
@@ -328,3 +331,161 @@ def test_the_catalog_constants_agree_with_each_other():
 def test_line_types_cannot_be_changed_by_a_caller():
     with pytest.raises(TypeError):
         LINE_TYPES["Int64"] = "float"
+
+
+def scan(name, **qualifiers):
+    """A TableScan node as EXPLAIN FORMAT pgjson writes it."""
+    return {"Node Type": "TableScan", "Output": ["time"], "Plans": [], "Relation Name": name, **qualifiers}
+
+
+def node(node_type, *children):
+    return {"Node Type": node_type, "Output": ["time"], "Plans": list(children)}
+
+
+PLAN = [
+    {
+        "Plan": node(
+            "Union",
+            node("Inner Join", node("Subquery", scan("cpu", Catalog="public", Schema="iox")), scan("cpu", Schema="iox")),
+            node("Subquery", scan("iox.cpu")),
+            scan("x, fetch=5"),
+            scan("queries", Schema="system"),
+            scan("system.queries"),
+            scan("tables", Schema="information_schema"),
+        )
+    },
+    {"Plan": scan("my table")},
+]
+
+
+def test_get_query_tables_reads_the_tables_from_the_logical_plan():
+    local = FakeInfluxDB(
+        lambda query, args, database: [
+            {"plan_type": "logical_plan", "plan": json.dumps(PLAN, indent=2)},
+            {"plan_type": "physical_plan", "plan": "not json"},
+        ]
+    )
+
+    assert get_query_tables(local, "SELECT 1") == (
+        ["cpu", "iox.cpu", "my table", "system.queries", "x, fetch=5"],
+        ["information_schema.tables", "system.queries"],
+    )
+
+
+CACHE_PLAN = [{"Plan": node("Inner Join", scan("last_cache()"), scan("distinct_cache()"), scan("mem"))}]
+EVALUATE = "SELECT arrow_cast((\n{}\n), 'Utf8') AS name"
+
+
+def cache_engine(values, plan=CACHE_PLAN, table_names=()):
+    """An engine that plans ``plan``, evaluates the arguments in ``values`` and refuses others."""
+
+    def responder(query, args, database):
+        if query.startswith("EXPLAIN"):
+            return [{"plan_type": "logical_plan", "plan": json.dumps(plan)}]
+        if query == "SHOW TABLES":
+            return [{"table_name": name, "table_type": "BASE TABLE"} for name in table_names]
+        prefix, suffix = EVALUATE.split("{}")
+        argument = query.removeprefix(prefix).removesuffix(suffix)
+        if argument not in values:
+            raise RuntimeError("Schema error: No field named a")
+        return [{"name": values[argument]}]
+
+    return FakeInfluxDB(responder)
+
+
+def test_get_query_tables_names_the_table_behind_a_cache_read_from_the_call():
+    # Mentions in comments, strings and quotes are skipped; the CTE column list "a" is refused.
+    sql = r"""WITH last_cache(a) AS (SELECT 1)
+SELECT * FROM last_cache /* last_cache('x') /* nested */ */ (concat('c', 'pu'), 'cpu_last') AS l
+JOIN distinct_cache($q$o'mem$q$) AS d ON l.host = d.host -- distinct_cache('x')
+WHERE l.host <> 'last_cache(''x'')' AND l.v <> E'\' last_cache(\'x\')' AND l."last_cache" IS NULL"""
+    local = cache_engine({"concat('c', 'pu')": "iox.cpu", "$q$o'mem$q$": "o'mem"})
+
+    assert get_query_tables(local, sql, database="db") == (["iox.cpu", "mem", "o'mem"], [])
+    assert local.calls[1:] == [
+        {"query": EVALUATE.format(argument), "args": None, "database": "db"}
+        for argument in ("a", "concat('c', 'pu')", "$q$o'mem$q$")
+    ]
+
+
+def test_get_query_tables_keeps_a_table_named_like_a_cache_read():
+    local = cache_engine({}, plan=[{"Plan": scan("last_cache()")}], table_names=["last_cache()"])
+
+    assert get_query_tables(local, 'SELECT * FROM "last_cache()"') == (["last_cache()"], [])
+
+
+@pytest.mark.parametrize(
+    "sql, reason",
+    [
+        ("SELECT * FROM cpu", ""),
+        ("SELECT * FROM last_cache(a) JOIN distinct_cache('mem')", ": Schema error: No field named a"),
+    ],
+)
+def test_get_query_tables_refuses_a_cache_read_whose_table_it_cannot_find(sql, reason):
+    local = cache_engine({"'mem'": "mem"})
+
+    with pytest.raises(ValueError) as caught:
+        get_query_tables(local, sql)
+    assert str(caught.value) == f"Cannot find the table the query reads through last_cache(){reason}"
+    assert (caught.value.__cause__ is not None) == bool(reason)
+
+
+@pytest.mark.parametrize(
+    "plan, error",
+    [
+        ("not json", "JSONDecodeError"),
+        (json.dumps([{"Node": {}}]), "KeyError: 'Plan'"),
+        (json.dumps([{"Plan": {"Node Type": "TableScan"}}]), "KeyError: 'Relation Name'"),
+        (json.dumps([{"Plan": "TableScan"}]), "AttributeError"),
+        (None, "TypeError"),
+    ],
+)
+def test_get_query_tables_refuses_a_plan_it_cannot_read(plan, error):
+    local = FakeInfluxDB(lambda query, args, database: [{"plan_type": "logical_plan", "plan": plan}])
+
+    with pytest.raises(ValueError, match=f"^Cannot read the query plan: {error}"):
+        get_query_tables(local, "SELECT * FROM cpu")
+
+
+def test_get_query_tables_explains_the_query_with_its_arguments_and_database():
+    empty_plan = [{"plan_type": "logical_plan", "plan": json.dumps([{"Plan": node("EmptyRelation")}])}]
+    local = FakeInfluxDB(lambda query, args, database: empty_plan)
+
+    assert get_query_tables(local, "SELECT * FROM t WHERE time >= $s", {"s": "x"}, database="db") == ([], [])
+    assert get_query_tables(local, "SELECT 1") == ([], [])
+
+    assert local.calls == [
+        {"query": "EXPLAIN FORMAT pgjson SELECT * FROM t WHERE time >= $s", "args": {"s": "x"}, "database": "db"},
+        {"query": "EXPLAIN FORMAT pgjson SELECT 1", "args": None, "database": None},
+    ]
+
+
+def test_get_query_tables_turns_an_engine_error_into_a_value_error():
+    engine_error = RuntimeError("table 'nope' not found")
+
+    def responder(query, args, database):
+        raise engine_error
+
+    with pytest.raises(ValueError, match="^Cannot plan the query: table 'nope' not found$") as caught:
+        get_query_tables(FakeInfluxDB(responder), "SELECT * FROM nope")
+    assert caught.value.__cause__ is engine_error
+
+
+@pytest.mark.parametrize(
+    "rows, reason",
+    [
+        (
+            [
+                {"plan_type": "initial_logical_plan", "plan": "Filter: cpu.time > Boolean(true)"},
+                {"plan_type": "logical_plan after type_coercion", "plan": "Error during planning: no common type"},
+            ],
+            "logical_plan after type_coercion: Error during planning: no common type",
+        ),
+        ([], "no plan returned"),
+    ],
+)
+def test_get_query_tables_refuses_a_query_without_a_logical_plan(rows, reason):
+    local = FakeInfluxDB(lambda query, args, database: rows)
+
+    with pytest.raises(ValueError, match=f"^Cannot plan the query: {reason}$"):
+        get_query_tables(local, "SELECT * FROM cpu WHERE time > true")

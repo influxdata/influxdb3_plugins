@@ -2,7 +2,7 @@ manifest_schema_version = "1.2"
 
 [plugin]
 name = "chronos_forecasting"
-version = "1.1.0"
+version = "1.2.0"
 description = "Zero-shot forecasting with Amazon Chronos models: on-demand HTTP and scheduled forecasts of a measurement field or any SQL query, per series, with prediction intervals."
 triggers = ["process_scheduled_call", "process_request"]
 homepage = "https://www.influxdata.com/"
@@ -16,4 +16,4 @@ exclude = [
 
 [dependencies]
 database_version = ">=3.8.2"
-python = ["chronos-forecasting>=2.0.0", "torch>=2.0.0", "influxdata-plugin-utils>=0.5.0"]
+python = ["chronos-forecasting>=2.0.0,<3", "torch>=2.0.0,<3", "influxdata-plugin-utils>=0.5.0,<1"]

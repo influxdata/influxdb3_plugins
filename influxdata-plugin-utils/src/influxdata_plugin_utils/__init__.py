@@ -10,7 +10,7 @@ Modules:
     write          - LineBuilder builders and resilient write_data
 """
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 from . import cache, config, introspection, parsing, sources, validation, write
 from .cache import cached
@@ -29,6 +29,7 @@ from .introspection import (
     TAG_DATA_TYPE,
     get_field_names,
     get_line_schema,
+    get_query_tables,
     get_schema,
     get_table_names,
     get_tag_names,
@@ -94,6 +95,7 @@ __all__ = [
     "TAG_DATA_TYPE",
     "get_field_names",
     "get_line_schema",
+    "get_query_tables",
     "get_schema",
     "get_table_names",
     "get_tag_names",

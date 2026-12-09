@@ -117,123 +117,123 @@ def get_table_names(
 # The schema of the database's own tables; a plan omits it for an unqualified name.
 _TABLE_SCHEMA = "iox"
 
-# Table functions that read a cache; the plan names their scan "<function>()".
-_CACHE_FUNCTIONS = ("last_cache", "distinct_cache")
+# The schema of the system tables; a plan scans its views without the schema.
+_SYSTEM_SCHEMA = "system"
 
-# One SQL token by the engine's rules; a block comment can nest, so _tokens finds its end.
-_TOKEN = re.compile(
-    r"""(?P<space>\s+|--[^\n]*)
-      | (?P<comment>/\*)
-      | (?P<string>[eE]'(?:[^'\\]|\\.|'')*'?|'(?:[^']|'')*'?|\$(?P<tag>\w*)\$.*?\$(?P=tag)\$)
-      | (?P<quoted>"(?:[^"]|"")*"?|`(?:[^`]|``)*`?)
-      | (?P<word>\w+)
-      | (?P<other>.)""",
-    re.VERBOSE | re.DOTALL,
+# The engine looks up the tables of this schema in lower case.
+_INFORMATION_SCHEMA = "information_schema"
+
+# Table functions that read the table their first argument names.
+_READING_FUNCTIONS = ("last_cache", "distinct_cache", "tag_values")
+
+# Table functions that read no table.
+_OTHER_FUNCTIONS = ("generate_series", "range")
+
+# InfluxDB before 3.5 gives the scan of every table function this name.
+_UNNAMED_FUNCTION_SCAN = "tmp_table"
+
+_UNKNOWN_SCAN = (
+    "Cannot tell what the scan {scan} reads: it is not a table or a view of the "
+    "database, and not a table function that get_query_tables knows"
 )
-_TOKEN_KINDS = ("space", "comment", "string", "quoted", "word", "other")
+_UNREADABLE_MENTION = (
+    "Cannot read {function} at offset {offset}: the query reads through a table "
+    "function, so every mention of {function} in its text must be a call with one "
+    "or two plain string literals, such as {function}('cpu')"
+)
+
+# The only arguments a call may have: ('table') or ('table', 'cache').
+_CALL_ARGUMENTS = re.compile(r"\s*\(\s*'([^']*)'\s*(?:,\s*'[^']*'\s*)?\)")
 
 
-def _tokens(sql: str) -> list[tuple[str, str, int, int]]:
-    """The tokens of ``sql`` as ``(kind, text, start, end)``, without spaces and comments."""
-    tokens, position = [], 0
-    while position < len(sql):
-        match = _TOKEN.match(sql, position)
-        kind = next(name for name in _TOKEN_KINDS if match.group(name) is not None)
-        end = match.end()
-        if kind == "comment":
-            depth = 1
-            while depth and end < len(sql):
-                if sql.startswith("/*", end):
-                    depth, end = depth + 1, end + 2
-                elif sql.startswith("*/", end):
-                    depth, end = depth - 1, end + 2
-                else:
-                    end += 1
-        elif kind != "space":
-            tokens.append((kind, sql[position:end], position, end))
-        position = end
-    return tokens
+def _called_tables(sql: str, function: str) -> set[str]:
+    """The tables named by the calls of the table function ``function`` in ``sql``.
+
+    Every mention of the name counts on its own, in any letter case and inside
+    comments and strings too, so no call that the engine runs is missed.
+
+    Raises:
+        ValueError: A mention is not a call with one or two plain string literals.
+    """
+    # Next to these characters the name is a part of a longer identifier.
+    mentions = rf"(?<![A-Za-z_]){function}(?![A-Za-z0-9_$#@])"
+    tables = set()
+    for mention in re.finditer(mentions, sql, re.IGNORECASE):
+        call = _CALL_ARGUMENTS.match(sql, mention.end())
+        if call is None:
+            raise ValueError(
+                _UNREADABLE_MENTION.format(function=function, offset=mention.start())
+            )
+        tables.add(call.group(1))
+    return tables
 
 
-def _first_arguments(sql: str, function: str) -> list[str]:
-    """The text of the first argument of each call of the table function ``function`` in ``sql``."""
-    tokens = _tokens(sql)
-    arguments = []
-    for index, (kind, text, _, _) in enumerate(tokens[:-1]):
-        if kind != "word" or text != function or tokens[index + 1][1] != "(":
-            continue
-        # The argument ends at the first comma or closing parenthesis outside nested brackets.
-        depth, begin = 0, tokens[index + 1][3]
-        for kind, text, start, _ in tokens[index + 2 :]:
-            if kind != "other":
-                continue
-            if text in ("(", "["):
-                depth += 1
-            elif text in (")", "]") and depth:
-                depth -= 1
-            elif text in (")", ",") and not depth:
-                arguments.append(sql[begin:start])
-                break
-    return arguments
+def _scan_functions(sql: str, scan: str) -> list[str]:
+    """The known table functions that can be behind the unqualified scan ``scan``.
+
+    The scan of a function is ``<name>()``, or ``<name>`` for a ``LATERAL`` call.
+    """
+    known = _READING_FUNCTIONS + _OTHER_FUNCTIONS
+    if scan == _UNNAMED_FUNCTION_SCAN:
+        # The scan does not say which function it is, but the text has to mention it.
+        return [name for name in known if re.search(name, sql, re.IGNORECASE)]
+    function = scan.removesuffix("()")
+    return [function] if function in known else []
 
 
-def _scanned_tables(plans: list) -> tuple[set[str], set[str]]:
-    """The database tables and the system tables that the scans of ``plans`` read.
+def _scanned_tables(plans: list) -> tuple[set[tuple], set[str]]:
+    """The scans of ``plans`` and the names of the recursive CTEs in them.
+
+    A scan is ``(schema, name, full_name)``. ``schema`` is None when the query
+    did not qualify the name. ``full_name`` is the dotted name, case-folded; a
+    recursive CTE scans its own rows under its name in that form.
 
     Raises:
         ValueError: A plan is not the JSON that ``EXPLAIN FORMAT pgjson`` writes.
     """
-    tables, system_tables = set(), set()
+    scans, recursive_ctes = set(), set()
     try:
         for plan in plans:
-            nodes = [entry["Plan"] for entry in json.loads(plan)]
+            nodes = [(entry["Plan"], "") for entry in json.loads(plan)]
             while nodes:
-                node = nodes.pop()
-                if node.get("Node Type") == "TableScan":
+                node, alias = nodes.pop()
+                node_type = node.get("Node Type")
+                if node_type == "TableScan":
                     schema, name = node.get("Schema"), node["Relation Name"]
-                    if schema in (None, _TABLE_SCHEMA):
-                        tables.add(name)
-                    else:
-                        system_tables.add(f"{schema}.{name}")
-                nodes.extend(node.get("Plans", []))
-    except (AttributeError, KeyError, TypeError, ValueError) as error:
-        raise ValueError(f"Cannot read the query plan: {type(error).__name__}: {error}") from error
-    return tables, system_tables
+                    if not isinstance(name, str):
+                        raise TypeError("a relation name is not a string")
+                    parts = [node.get("Catalog"), schema, name]
+                    full_name = ".".join(part for part in parts if part is not None)
+                    scans.add((schema, name, full_name.casefold()))
+                elif node_type == "Subquery":
+                    alias = node.get("Alias", "")
+                elif node_type == "RecursiveQuery":
+                    recursive_ctes.add(alias.casefold())
+                nodes.extend((child, alias) for child in node.get("Plans", []))
+    except (AttributeError, KeyError, RecursionError, TypeError, ValueError) as error:
+        reason = f"{type(error).__name__}: {error}"
+        raise ValueError(f"Cannot read the query plan: {reason}") from error
+    return scans, recursive_ctes
 
 
-def _cache_read_tables(influxdb3_local, sql: str, function: str, database: str | None) -> set[str]:
-    """The tables behind the scan ``<function>()`` in the plan of ``sql``.
-
-    The engine evaluates the first argument of each call: it accepts any
-    constant string expression there, such as ``'cpu'`` or ``concat('c', 'pu')``.
-    When no call names a table, the scan reads a table named ``<function>()``
-    if the database has one.
+def _catalog_names(
+    influxdb3_local, database: str | None
+) -> tuple[set[tuple], set[str]]:
+    """The ``(schema, name)`` pairs of ``SHOW TABLES`` and the system view names.
 
     Raises:
-        ValueError: Neither a call nor the database names the table; the
-            message holds the last engine error, if any.
+        ValueError: The catalog cannot be read.
     """
-    tables, error = set(), None
-    for argument in _first_arguments(sql, function):
-        query = f"SELECT arrow_cast((\n{argument}\n), 'Utf8') AS name"
-        try:
-            rows = _query(influxdb3_local, query, database=database)
-        except Exception as caught:
-            # Not a table function call, for example the column list of a CTE named like it.
-            error = caught
-            continue
-        if rows and isinstance(rows[0].get("name"), str):
-            tables.add(rows[0]["name"])
-    if tables:
-        return tables
-    scan = f"{function}()"
+    listed, system_views = set(), set()
     try:
-        if scan in get_table_names(influxdb3_local, database=database, use_cache=False):
-            return {scan}
-    except Exception as caught:
-        error = caught
-    reason = f": {error}" if error is not None else ""
-    raise ValueError(f"Cannot find the table the query reads through {scan}{reason}") from error
+        for row in _query(influxdb3_local, "SHOW TABLES", database=database):
+            schema, name = row.get("table_schema"), row.get("table_name")
+            listed.add((schema, name))
+            if schema == _SYSTEM_SCHEMA and row.get("table_type") == "VIEW":
+                system_views.add(name)
+    except Exception as error:
+        raise ValueError(f"Cannot list the tables of the database: {error}") from error
+    return listed, system_views
 
 
 def get_query_tables(
@@ -245,38 +245,77 @@ def get_query_tables(
 ) -> tuple[list[str], list[str]]:
     """Return the tables a query reads, from its logical plan.
 
-    Runs ``EXPLAIN FORMAT pgjson <sql>``, which needs InfluxDB 3.4 or later;
-    older versions cannot plan any query. A subquery, alias or CTE resolves to
-    the tables it scans; a recursive CTE also comes back by its own name.
-    ``cpu``, ``iox.cpu`` and ``public.iox.cpu`` are the same table ``cpu``.
+    Plans the query with ``EXPLAIN FORMAT pgjson <sql>`` (InfluxDB 3.4 or
+    later) and checks every scanned name with one ``SHOW TABLES`` query; the
+    query itself is not run. A subquery, alias or CTE resolves to the tables it
+    scans. ``cpu``, ``iox.cpu`` and ``public.iox.cpu`` are the same table
+    ``cpu``.
 
-    The plan does not name the table of a ``last_cache(...)`` or
-    ``distinct_cache(...)`` read, so it is taken from the query text: the first
-    argument of the call, evaluated by the engine with one more query per call.
-    When the query reads through ``last_cache``, a ``last_cache`` call in a CTE
-    that the query does not use is listed as well; the same holds for
-    ``distinct_cache``. A table that is itself named ``last_cache()`` or
-    ``distinct_cache()`` comes back by that name.
+    The table functions ``generate_series`` and ``range`` and a recursive CTE
+    are not tables, and the view ``system.processing_engine_logs`` is a system
+    table. The plan names all of them like tables, so the answer can hold
+    more than the query reads. A table of the database is listed when it is
+    named like a recursive CTE of the query, like a system view, or like the
+    scan of a table function that the query calls: ``range()``, ``range`` for
+    a ``LATERAL`` call, ``tmp_table`` on InfluxDB before 3.5. The system view
+    is listed when a table or a recursive CTE of the query has its name. The
+    plan writes the name of a recursive CTE in lower case and splits it at
+    its dots: ``"iox.cpu"`` lists ``cpu``, ``"system.queries"`` lists
+    ``system.queries``, and such a name that the catalog does not list raises
+    ``ValueError``.
+
+    The plan does not name the table that ``last_cache(...)``,
+    ``distinct_cache(...)`` or ``tag_values(...)`` reads, so it is taken from
+    the query text. When the query reads through one of these functions,
+    every mention of the function's name in the text must be a call with one
+    or two plain string literals, ``last_cache('cpu')`` or
+    ``last_cache('cpu', 'my_cache')``; the first literal is listed as a table.
+    A mention in a comment or a string counts too. Any other mention raises
+    ``ValueError``: a call written another way (an expression or a comment
+    inside it, a quote in the table name, a quoted function name, a dot after
+    the name), or the name used as a table, a CTE, an alias or a word of a
+    comment. A name is not a mention only when an ASCII letter or ``_`` stands
+    right before it, or an ASCII letter, a digit or one of ``_ $ # @`` right
+    after it, as in ``cpu_host_last_cache``. All of this also applies to a
+    query that reads a table named ``tmp_table`` and, on InfluxDB before 3.5,
+    to a query that calls any table function.
+
+    The answer holds for the given ``args`` at the time of the call: the
+    optimizer leaves out a table whose rows a constant condition rules out,
+    such as ``WHERE $src = 'cpu'`` for another ``src``, ``WHERE false``,
+    ``LIMIT 0`` or a time bound that ``now()`` has not reached. Check the
+    query on every run, with the arguments of that run. Only planning is
+    checked: a query that passes can still fail when it runs.
 
     Args:
         influxdb3_local: The plugin runtime API.
-        sql: The query; it is planned, not run.
+        sql: The query. ``EXPLAIN <query>`` is refused by the engine, and
+            ``EXPLAIN ANALYZE <query>`` is planned like ``<query>``.
         args: The ``$name`` parameters of ``sql``; values must be strings, as
             for ``influxdb3_local.query``.
         database: The database to plan in; default the trigger's database.
 
     Returns:
         ``(tables, system_tables)``, each sorted and without repeats; both
-        empty for a query without tables. ``tables`` holds the tables of the
-        database by their catalog name, a dot included (a table named
-        ``system.queries`` comes back here); ``system_tables`` holds the
-        ``system`` and ``information_schema`` tables as ``schema.name``.
+        empty for a query that reads no table, ``DESCRIBE`` included.
+        ``tables`` holds the tables of the database by their catalog name, a
+        dot included (a table named ``system.queries`` comes back here);
+        ``system_tables`` holds the ``system`` and ``information_schema``
+        tables as ``schema.name``, spelled as the catalog lists them
+        (``information_schema."TABLES"`` is ``information_schema.tables``).
 
     Raises:
-        ValueError: The query cannot be planned (bad syntax, an unknown table
-            or column, a failed planner rule such as a type mismatch, or
-            InfluxDB older than 3.4; the message holds the engine's error), the
-            plan cannot be read, or the table of a cache read cannot be found.
+        ValueError: One of these happened; the message says which.
+
+            - The query cannot be planned: bad syntax, an unknown table or
+              column, a failed planner rule such as a type mismatch, or
+              InfluxDB older than 3.4. The message holds the engine's error.
+            - The plan or the catalog cannot be read.
+            - A scan is not a table, a system view, a recursive CTE or one of
+              the five table functions named above.
+            - The query reads through ``last_cache``, ``distinct_cache`` or
+              ``tag_values`` and a mention of the function is not such a
+              call, or no call names a table.
     """
     try:
         rows = _query(influxdb3_local, f"EXPLAIN FORMAT pgjson {sql}", args, database)
@@ -284,17 +323,48 @@ def get_query_tables(
         raise ValueError(f"Cannot plan the query: {error}") from error
     plans = [row.get("plan") for row in rows if row.get("plan_type") == "logical_plan"]
     if not plans:
-        # A failed planner rule does not raise: EXPLAIN ends with a row that holds its error.
+        # A failed planner rule does not raise: the last EXPLAIN row holds its error.
         reason = "no plan returned"
         if rows:
             reason = f"{rows[-1].get('plan_type')}: {rows[-1].get('plan')}"
         raise ValueError(f"Cannot plan the query: {reason}")
-    tables, system_tables = _scanned_tables(plans)
-    for function in _CACHE_FUNCTIONS:
-        scan = f"{function}()"
-        if scan in tables:
-            tables.discard(scan)
-            tables |= _cache_read_tables(influxdb3_local, sql, function, database)
+    scans, recursive_ctes = _scanned_tables(plans)
+    if not scans:
+        return [], []
+    listed, system_views = _catalog_names(influxdb3_local, database)
+    schemas = {schema for schema, _ in listed}
+    tables, system_tables = set(), set()
+    for schema, name, full_name in sorted(scans, key=lambda scan: scan[2]):
+        if schema is not None:
+            if schema == _INFORMATION_SCHEMA:
+                name = name.lower()
+            if (schema, name) in listed:
+                if schema == _TABLE_SCHEMA:
+                    tables.add(name)
+                else:
+                    system_tables.add(f"{schema}.{name}")
+            # A recursive CTE explains a scan only outside the schemas of the catalog.
+            elif schema in schemas or full_name not in recursive_ctes:
+                raise ValueError(_UNKNOWN_SCAN.format(scan=f"{schema}.{name}"))
+            continue
+        is_table, is_view = (_TABLE_SCHEMA, name) in listed, name in system_views
+        if is_table:
+            tables.add(name)
+        if is_view:
+            system_tables.add(f"{_SYSTEM_SCHEMA}.{name}")
+        functions = _scan_functions(sql, name)
+        called_tables = set()
+        for function in functions:
+            if function in _READING_FUNCTIONS:
+                called_tables |= _called_tables(sql, function)
+        tables |= called_tables
+        if is_table or is_view or called_tables or full_name in recursive_ctes:
+            continue
+        # What is left has to be the scan of a table function that reads no table.
+        if not functions:
+            raise ValueError(_UNKNOWN_SCAN.format(scan=name))
+        if not set(functions) & set(_OTHER_FUNCTIONS):
+            raise ValueError(f"Cannot find the table the query reads through {name}")
     return sorted(tables), sorted(system_tables)
 
 

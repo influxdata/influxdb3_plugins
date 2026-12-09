@@ -280,21 +280,62 @@ if target_table in tables:
 | `cpu`, `iox.cpu` or `public.iox.cpu` | `cpu` | |
 | `"iox.cpu"`, `"system.queries"` (names with a dot) | `iox.cpu`, `system.queries` | |
 | `system.queries`, `information_schema.tables` | | `system.queries`, `information_schema.tables` |
-| `last_cache('cpu')`, `distinct_cache(concat('c', 'pu'), 'my_cache')` | `cpu` | |
+| `system.processing_engine_logs` (a view) | | `system.processing_engine_logs` |
+| `last_cache('cpu')`, `distinct_cache('cpu', 'my_cache')`, `tag_values('cpu')` | `cpu` | |
+| `generate_series(1, 3)`, `range(3)`, a recursive CTE that reads only its own rows, `DESCRIBE cpu` | | |
 
-A recursive CTE also comes back by its own name.
+Every name the plan scans is checked against the catalog with one `SHOW TABLES`
+query. The plan names a table function, a recursive CTE and a system view like
+a table, so the answer can hold more than the query reads:
 
-The plan does not name the table of a `last_cache(...)` or `distinct_cache(...)`
-read, so it is taken from the query text: the first argument of the call,
-evaluated by the engine with one more query per call. When the query reads
-through `last_cache`, a `last_cache` call in a CTE that the query does not use
-is listed as well; the same holds for `distinct_cache`. A table that is itself
-named `last_cache()` or `distinct_cache()` comes back by that name.
+- a table of the database is listed when it is named like a recursive CTE of
+  the query (`WITH RECURSIVE cpu AS (...)` lists `cpu`), like a system view
+  (`processing_engine_logs`), or like the scan of a table function that the
+  query calls (`range()`, `range` for a `LATERAL` call, `tmp_table` on InfluxDB
+  older than 3.5);
+- the system view is listed when a table or a recursive CTE of the query has
+  its name;
+- the plan writes the name of a recursive CTE in lower case and splits it at
+  its dots, so `"iox.cpu"` lists `cpu` and `"system.queries"` lists
+  `system.queries`; such a name that the catalog does not list raises
+  `ValueError`.
 
-A query that cannot be planned (bad syntax, an unknown table or column, a
+A scan that is none of these raises `ValueError`. So does a table function
+other than the five in the table above. `tag_values` exists only in newer
+InfluxDB 3 Enterprise versions; elsewhere the query cannot be planned.
+
+The plan does not name the table that `last_cache(...)`, `distinct_cache(...)`
+or `tag_values(...)` reads, so it is taken from the query text. When the query
+reads through one of these functions, every mention of the function's name in
+the text must be a call with one or two plain string literals,
+`last_cache('cpu')` or `last_cache('cpu', 'my_cache')`; the first literal is
+listed as a table. A mention in a comment or a string counts too. Any other
+mention raises `ValueError`:
+
+- a call written another way: `last_cache(concat('c', 'pu'))`,
+  `last_cache /* x */ ('cpu')`, `last_cache.x('cpu')`,
+  `LATERAL "last_cache"('cpu')`, a table name with a quote (`'o''brien'`);
+- the name used as a table, a CTE, an alias or a word of a comment.
+
+A name is not a mention only when an ASCII letter or `_` stands right before
+it, or an ASCII letter, a digit or one of `_ $ # @` right after it, as in
+`cpu_host_last_cache`. InfluxDB older than 3.5 does not name the table function
+of a scan, so there all of this applies whenever the query calls any table
+function; on every version it applies to a query that reads a table named
+`tmp_table`.
+
+The answer holds for the given arguments at the time of the call. The plan is
+optimized, so a table whose rows a constant condition rules out is left out:
+`WHERE $src = 'cpu'` for another `src`, `WHERE false`, `LIMIT 0`, or a time
+bound that `now()` has not reached. Check the query on every run, with the
+arguments of that run, not once at setup.
+
+A query that fails logical planning (bad syntax, an unknown table or column, a
 failed planner rule such as a type mismatch, InfluxDB older than 3.4) raises
-`ValueError` with the engine's error. So does a cache read whose table cannot
-be found, with the last error of the engine if there was one.
+`ValueError` with the engine's error. So do `EXPLAIN <query>` (the engine does
+not nest `EXPLAIN`; `EXPLAIN ANALYZE <query>` is planned like `<query>`) and a
+cache read whose table cannot be found. Only logical planning is checked: a
+query that passes can still fail when it runs.
 
 ## Cross-database queries
 

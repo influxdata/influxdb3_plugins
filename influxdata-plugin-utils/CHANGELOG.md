@@ -14,16 +14,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `introspection.get_query_tables(influxdb3_local, sql, args=None, *, database=None)`
   returns `(tables, system_tables)`, the sorted names of the tables a query
   reads, taken from the logical plan of `EXPLAIN FORMAT pgjson <sql>`
-  (InfluxDB 3.4+): a subquery, alias or CTE resolves to the tables it scans, a
-  recursive CTE also comes back by its own name. `tables` holds the tables of
-  the database by their catalog name, a dot included; `system_tables` holds
-  `system` and `information_schema` tables as `schema.name`
-  (`system.queries`). The table of a `last_cache(...)` / `distinct_cache(...)`
-  read, which the plan does not name, is the first argument of the call,
-  evaluated by the engine with one more query per call. `args` are the
-  `$name` parameters of the query. A query that cannot be planned, or an
-  engine older than 3.4, raises `ValueError` with the engine's error; so do a
-  plan that cannot be read and a cache read whose table cannot be found.
+  (InfluxDB 3.4+): a subquery, alias or CTE resolves to the tables it scans.
+  `tables` holds the tables of the database by their catalog name, a dot
+  included; `system_tables` holds `system` and `information_schema` tables as
+  `schema.name` (`system.queries`). Every scanned name is checked with one
+  `SHOW TABLES` query: the table functions `generate_series` and `range` and a
+  recursive CTE that reads its own rows are not tables, and the view
+  `system.processing_engine_logs` is a system table; a table of the database
+  that has the name of such a scan is listed too. The table that
+  `last_cache(...)`, `distinct_cache(...)` or `tag_values(...)` reads, which
+  the plan does not name, is taken from the query text: when the query reads
+  through one of them, every mention of the function in the text must be a
+  call with one or two plain string literals (`last_cache('cpu')`,
+  `last_cache('cpu', 'my_cache')`). The answer holds for the given `args`, the
+  `$name` parameters of the query, at the time of the call. A query that
+  cannot be planned, or an engine older than 3.4, raises `ValueError` with the
+  engine's error; so do a plan or a catalog that cannot be read, a scan that
+  is none of the above (another table function included), and a mention of
+  these three functions that is not such a call.
 
 ## [0.5.0] - 2026-09-16
 

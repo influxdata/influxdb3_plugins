@@ -317,9 +317,10 @@ flat_sensors,building=BuildingB,zone=Zone1 Temperature=20.1,Humidity=50.2 <times
 All file paths in the plugin (configuration file, certificates) follow the same resolution logic:
 
 - **Absolute paths** (e.g., `/etc/opcua/client.der`) are used as-is
-- **Relative paths** (e.g., `certs/client.der`) are resolved from `PLUGIN_DIR` environment variable
+- **Relative paths** (e.g., `certs/client.der`) are resolved against the plugin directory, taken from `PLUGIN_DIR`, then `INFLUXDB3_PLUGIN_DIR`, then the parent of `VIRTUAL_ENV`
 
-If you specify a relative path and `PLUGIN_DIR` is not set, the plugin returns an error.
+If `PLUGIN_DIR` is set, the plugin uses it without checking the other directories.
+If `PLUGIN_DIR` isn't set and the file isn't found in `INFLUXDB3_PLUGIN_DIR` or the parent of `VIRTUAL_ENV`, the plugin returns an error.
 
 ### Example TOML configuration
 

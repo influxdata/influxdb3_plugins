@@ -44,7 +44,8 @@ This plugin includes a JSON metadata schema in its docstring that defines suppor
 
 With the default `auth_mechanism=plain`, provide both `username` and `password`.
 Use dedicated broker credentials for this plugin.
-Don't log the credentials.
+Trigger arguments, including `password`, are readable from the `system.processing_engine_trigger_arguments` table.
+To keep the password out of trigger arguments, set `username` and `password` in the `[amqp]` section of a TOML configuration file.
 
 **Authentication mechanisms:**
 - `plain` - Username/password authentication (SASL PLAIN). Both `username` and `password` are required; the plugin no longer falls back to the RabbitMQ default `guest`/`guest` credentials.
@@ -58,8 +59,8 @@ Don't log the credentials.
 | `ssl_client_cert` | `[amqp.ssl]` `client_cert` | string | none    | Path to client certificate for mutual TLS                        |
 | `ssl_client_key`  | `[amqp.ssl]` `client_key`  | string | none    | Path to client private key for mutual TLS                        |
 
-For mutual TLS, provide both `ssl_client_cert` and `ssl_client_key`.
-The plugin enables SSL when you provide `ssl_ca_cert`.
+For mutual TLS, provide `ssl_ca_cert`, `ssl_client_cert`, and `ssl_client_key`.
+The plugin enables SSL only when you provide `ssl_ca_cert`; without it, the plugin ignores `ssl_client_cert` and `ssl_client_key`.
 
 These paths refer to files on the server running InfluxDB, not the computer running the CLI.
 For a container deployment, make the files available inside the container.
@@ -476,7 +477,8 @@ ls /etc/amqp/my_amqp_config.toml
 
 #### "Both ssl_client_cert and ssl_client_key must be provided for mutual TLS"
 
-For mutual TLS authentication, both client certificate and key are required.
+For mutual TLS, provide `ssl_ca_cert`, `ssl_client_cert`, and `ssl_client_key`.
+Without `ssl_ca_cert`, the plugin doesn't use TLS and ignores `ssl_client_cert` and `ssl_client_key`.
 
 #### "No fields were mapped from JSON data"
 

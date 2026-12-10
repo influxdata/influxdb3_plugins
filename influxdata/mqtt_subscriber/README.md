@@ -33,19 +33,21 @@ In TOML configuration, `broker_host` and `topics` are placed under the `[mqtt]` 
 
 In TOML configuration, these parameters are placed under the `[mqtt]` section.
 
-| Parameter         | Type    | Default        | Description                                                                              |
-|-------------------|---------|----------------|------------------------------------------------------------------------------------------|
-| `broker_port`     | integer | 1883           | MQTT broker port (1883 for non-TLS, 8883 for TLS)                                        |
-| `qos`             | integer | 1              | MQTT Quality of Service level (0, 1, or 2)                                               |
-| `client_id`       | string  | auto-generated | MQTT client identifier (must be unique per broker)                                       |
-| `max_queue_bytes` | integer | 67108864       | Maximum total bytes of MQTT payloads buffered between scheduled drains (default: 64 MiB) |
+| Parameter         | Type    | Default                     | Description                                                                              |
+|-------------------|---------|-----------------------------|------------------------------------------------------------------------------------------|
+| `broker_port`     | integer | 1883                        | MQTT broker port (1883 for non-TLS, 8883 for TLS)                                        |
+| `qos`             | integer | 1                           | MQTT Quality of Service level (0, 1, or 2)                                               |
+| `client_id`       | string  | `influxdb3_mqtt_subscriber` | MQTT client identifier (must be unique per broker)                                       |
+| `max_queue_bytes` | integer | 67108864                    | Maximum total bytes of MQTT payloads buffered between scheduled drains (default: 64 MiB) |
 
 
 **Recommendation:** Use QoS 1 for most IoT scenarios. It provides reliable delivery with minimal overhead.
 
 **About `max_queue_bytes`:** Between two scheduled fires, paho's network thread buffers incoming MQTT messages in an in-memory queue inside the plugin. To protect InfluxDB from a misbehaving or malicious broker, the plugin tracks the running total of buffered payload sizes; once it would exceed `max_queue_bytes`, new messages are dropped (the existing queue is still processed normally). Drop counts are reported per-topic in the `mqtt_stats` table (`messages_dropped` field) and a summary error is logged at the end of each cycle when any drops occurred. Raise this value if you expect high-throughput bursts; lower it on memory-constrained hosts.
 
-If you set `client_id`, choose a value that is unique on your broker.
+Every trigger that doesn't set `client_id` uses the same default ID, `influxdb3_mqtt_subscriber`.
+Set a unique `client_id` for each trigger that connects to the same broker.
+When two clients connect with the same ID, the broker disconnects the earlier one.
 
 ### Authentication parameters
 
@@ -80,7 +82,8 @@ In TOML configuration, these parameters are placed under the `[mqtt.tls]` sectio
 | `client_cert` | string | none    | Path to client certificate for mutual TLS |
 | `client_key`  | string | none    | Path to client private key for mutual TLS |
 
-For mutual TLS, provide both `client_cert` and `client_key`.
+For mutual TLS, provide `ca_cert`, `client_cert`, and `client_key`.
+Without `ca_cert`, the plugin doesn't use TLS and ignores `client_cert` and `client_key`.
 
 These paths refer to files on the server running InfluxDB, not the computer running the CLI.
 For a container deployment, make the files available inside the container.
@@ -520,7 +523,8 @@ a trusted network.
 
 #### "Both client_cert and client_key must be provided for mutual TLS"
 
-For mutual TLS authentication, both client certificate and key are required.
+For mutual TLS, provide `ca_cert`, `client_cert`, and `client_key`.
+Without `ca_cert`, the plugin doesn't use TLS and ignores `client_cert` and `client_key`.
 
 #### "No fields were mapped from JSON data"
 

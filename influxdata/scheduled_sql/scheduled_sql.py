@@ -5,13 +5,13 @@
         {
             "name": "task_name",
             "example": "requests_per_minute",
-            "description": "Task identifier: the task tag of every history row and the key of the checkpoint. A non-empty string of at most 128 characters without line breaks. Required.",
+            "description": "Task identifier: the task tag of every history row and the key of the checkpoint. A non-empty string of at most 128 characters without line breaks or tabs that does not end with a backslash. Required.",
             "required": true
         },
         {
             "name": "query",
             "example": "SELECT date_bin(INTERVAL '1 minute', time) AS time, host, count(*) AS n FROM requests WHERE time >= $start AND time < $end GROUP BY 1, host",
-            "description": "SQL run once per window. It must contain the placeholders $start and $end, which the plugin binds to the window bounds (RFC 3339 UTC strings); the query itself restricts time to [$start, $end). The result needs a column named time; rows whose time is outside the window are dropped. The CLI splits --trigger-arguments at commas, so set a query with commas in the TOML file or through the HTTP API. Trigger arguments are readable in system.processing_engine_trigger_arguments, so keep secrets out of the query. Required.",
+            "description": "SQL run once per window. It must contain the placeholders $start and $end, which the plugin binds to the window bounds (RFC 3339 UTC strings); the query itself restricts time to [$start, $end). The result needs a column named time that holds nanosecond timestamps; rows whose time is outside the window are dropped. The CLI splits --trigger-arguments at commas, so set a query with commas in the TOML file or through the HTTP API. Trigger arguments are readable in system.processing_engine_trigger_arguments, so keep secrets out of the query. Required.",
             "required": true
         },
         {
@@ -77,7 +77,7 @@
         {
             "name": "on_stale_checkpoint",
             "example": "last_interval",
-            "description": "What to do when no successful chunk was recorded within checkpoint_lookback. last_interval (default): process only the last complete interval and log a warning. fail: refuse the run, unless there is no history at all (first run), which still processes the last complete interval.",
+            "description": "What to do when no successful chunk was recorded within checkpoint_lookback. last_interval (default): process only the last complete interval and log a warning. fail: refuse the run, unless no chunk of a scheduled run or a run request has ever succeeded (first run), which still processes the last complete interval.",
             "required": false
         },
         {
@@ -103,13 +103,13 @@
         {
             "name": "task_name",
             "example": "requests_per_minute",
-            "description": "Task identifier: the task tag of every history row and the key of the checkpoint. A non-empty string of at most 128 characters without line breaks. Required once all layers are merged; a request may set it only if no trigger argument, environment variable or TOML setting does, and cannot change it once set. Two triggers of one task use the same name.",
+            "description": "Task identifier: the task tag of every history row and the key of the checkpoint. A non-empty string of at most 128 characters without line breaks or tabs that does not end with a backslash. Required once all layers are merged; a request may set it only if no trigger argument, environment variable or TOML setting does, and cannot change it once set. Two triggers of one task use the same name.",
             "required": false
         },
         {
             "name": "query",
             "example": "SELECT date_bin(INTERVAL '1 minute', time) AS time, host, count(*) AS n FROM requests WHERE time >= $start AND time < $end GROUP BY 1, host",
-            "description": "SQL run once per window. It must contain the placeholders $start and $end, which the plugin binds to the window bounds (RFC 3339 UTC strings); the query itself restricts time to [$start, $end). The result needs a column named time; rows whose time is outside the window are dropped. The CLI splits --trigger-arguments at commas, so set a query with commas in the TOML file or through the HTTP API. Trigger arguments are readable in system.processing_engine_trigger_arguments, so keep secrets out of the query. Required once all layers are merged; a request may set it only if no lower layer does, and with it any caller of the endpoint can run SQL with the plugin's rights.",
+            "description": "SQL run once per window. It must contain the placeholders $start and $end, which the plugin binds to the window bounds (RFC 3339 UTC strings); the query itself restricts time to [$start, $end). The result needs a column named time that holds nanosecond timestamps; rows whose time is outside the window are dropped. The CLI splits --trigger-arguments at commas, so set a query with commas in the TOML file or through the HTTP API. Trigger arguments are readable in system.processing_engine_trigger_arguments, so keep secrets out of the query. Required once all layers are merged; a request may set it only if no lower layer does, and with it any caller of the endpoint can run SQL with the plugin's rights.",
             "required": false
         },
         {
@@ -127,7 +127,7 @@
         {
             "name": "target_database",
             "example": "analytics",
-            "description": "Database the result rows are written to, a valid database name. Default: the trigger's database. A database that does not exist is created by the first write. A request may set it only if no lower layer does.",
+            "description": "Database the result rows are written to, a valid database name. Default: the trigger's database. A database that does not exist is created by the first write. A backfill into it without force needs InfluxDB 3.10.0 or later. A request may set it only if no lower layer does.",
             "required": false
         },
         {
@@ -175,7 +175,7 @@
         {
             "name": "on_stale_checkpoint",
             "example": "last_interval",
-            "description": "What to do when no successful chunk was recorded within checkpoint_lookback. last_interval (default): process only the last complete interval and log a warning. fail: refuse the run, unless there is no history at all (first run), which still processes the last complete interval.",
+            "description": "What to do when no successful chunk was recorded within checkpoint_lookback. last_interval (default): process only the last complete interval and log a warning. fail: refuse the run, unless no chunk of a scheduled run or a run request has ever succeeded (first run), which still processes the last complete interval.",
             "required": false
         },
         {
@@ -201,13 +201,13 @@
         {
             "name": "start",
             "example": "2026-11-01T00:00:00Z",
-            "description": "Start of the range of a backfill, an RFC 3339 timestamp, rounded down to a window boundary. Between 1677-09-21T00:12:44Z and 2262-04-11T23:47:16Z. Required with backfill, not allowed with run. Accepted only in the request body.",
+            "description": "Start of the range of a backfill, an RFC 3339 timestamp (read as UTC when it has no offset), rounded down to a window boundary. Between 1677-09-21T00:12:44Z and 2262-04-11T23:47:16Z. Required with backfill, not allowed with run. Accepted only in the request body.",
             "required": false
         },
         {
             "name": "end",
             "example": "2026-11-08T00:00:00Z",
-            "description": "End of the range of a backfill (exclusive), an RFC 3339 timestamp, rounded down to a window boundary and capped at the newest boundary. Between 1677-09-21T00:12:44Z and 2262-04-11T23:47:16Z. A range that is empty after rounding is refused. Required with backfill, not allowed with run. Accepted only in the request body.",
+            "description": "End of the range of a backfill (exclusive), an RFC 3339 timestamp (read as UTC when it has no offset), rounded down to a window boundary and capped at the newest boundary. Between 1677-09-21T00:12:44Z and 2262-04-11T23:47:16Z. A range that is empty after rounding is refused. Required with backfill, not allowed with run. Accepted only in the request body.",
             "required": false
         },
         {
@@ -231,13 +231,13 @@
         {
             "name": "task_name",
             "example": "requests_per_minute",
-            "description": "Task identifier: the task tag of every history row and the key of the checkpoint. A non-empty string of at most 128 characters without line breaks. Required once all layers are merged; a request may set it only if no trigger argument, environment variable or TOML setting does, and cannot change it once set. Two triggers of one task use the same name.",
+            "description": "Task identifier: the task tag of every history row and the key of the checkpoint. A non-empty string of at most 128 characters without line breaks or tabs that does not end with a backslash. Required once all layers are merged; a request may set it only if no trigger argument, environment variable or TOML setting does, and cannot change it once set. Two triggers of one task use the same name.",
             "required": false
         },
         {
             "name": "query",
             "example": "SELECT date_bin(INTERVAL '1 minute', time) AS time, host, count(*) AS n FROM requests WHERE time >= $start AND time < $end GROUP BY 1, host",
-            "description": "SQL run once per window. It must contain the placeholders $start and $end, which the plugin binds to the window bounds (RFC 3339 UTC strings); the query itself restricts time to [$start, $end). The result needs a column named time; rows whose time is outside the window are dropped. Required once all layers are merged; a request may set it only if no lower layer does, and with it any caller of the endpoint can run SQL with the plugin's rights.",
+            "description": "SQL run once per window. It must contain the placeholders $start and $end, which the plugin binds to the window bounds (RFC 3339 UTC strings); the query itself restricts time to [$start, $end). The result needs a column named time that holds nanosecond timestamps; rows whose time is outside the window are dropped. Required once all layers are merged; a request may set it only if no lower layer does, and with it any caller of the endpoint can run SQL with the plugin's rights.",
             "required": false
         },
         {
@@ -255,7 +255,7 @@
         {
             "name": "target_database",
             "example": "analytics",
-            "description": "Database the result rows are written to, a valid database name. Default: the trigger's database. A database that does not exist is created by the first write. A request may set it only if no lower layer does.",
+            "description": "Database the result rows are written to, a valid database name. Default: the trigger's database. A database that does not exist is created by the first write. A backfill into it without force needs InfluxDB 3.10.0 or later. A request may set it only if no lower layer does.",
             "required": false
         },
         {
@@ -303,7 +303,7 @@
         {
             "name": "on_stale_checkpoint",
             "example": "last_interval",
-            "description": "What to do when no successful chunk was recorded within checkpoint_lookback. last_interval (default): process only the last complete interval and log a warning. fail: refuse the run, unless there is no history at all (first run), which still processes the last complete interval.",
+            "description": "What to do when no successful chunk was recorded within checkpoint_lookback. last_interval (default): process only the last complete interval and log a warning. fail: refuse the run, unless no chunk of a scheduled run or a run request has ever succeeded (first run), which still processes the last complete interval.",
             "required": false
         },
         {
@@ -328,7 +328,7 @@ from typing import NamedTuple
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from influxdata_plugin_utils.config import merge_config_layers
-from influxdata_plugin_utils.introspection import get_query_tables, get_table_names
+from influxdata_plugin_utils.introspection import get_query_tables
 from influxdata_plugin_utils.parsing import (
     parse_bool,
     parse_delimited_list,
@@ -352,8 +352,13 @@ ENV_PREFIX = "INFLUXDB3_SCHEDULED_SQL_"
 HEADER_PREFIX = "X-Influxdb3-Scheduled-Sql-"
 
 HISTORY_TABLE = "scheduled_sql_runs"
+# The schema of the tables that users write.
+TABLE_SCHEMA = "iox"
+# What the engine says about a query on a database that does not exist.
+MISSING_DATABASE = "database not found"
+# How the engine names the type of a nanosecond timestamp column of any zone; the spelling depends on its version.
+NANOSECOND_TIMESTAMP_TYPES = ("Timestamp(ns", "Timestamp(Nanosecond")
 HISTORY_TAG_COLUMNS = ("task", "mode", "status")
-HISTORY_FIELD_COLUMNS = ("window_start", "window_end", "rows", "duration_ms", "error")
 
 MODE_SCHEDULED = "scheduled"
 MODE_RUN_NOW = "run_now"
@@ -433,7 +438,7 @@ PINNED_SETTINGS = (
 
 
 class ConfigError(ValueError):
-    """A setting or request that the plugin refuses before any query or write."""
+    """A setting, a request or a run that the plugin refuses before any write."""
 
 
 @dataclass(frozen=True)
@@ -470,8 +475,12 @@ class CallParameters:
 
 
 CONFIG_FILE_ENV = f"{ENV_PREFIX}CONFIG_FILE_PATH"
-# A zone is UTC when its offset is zero on both days of this year.
-UTC_CHECK_YEAR = 2026
+# The names of UTC, in lower case; every other zone follows its own local days.
+UTC_ZONE_NAMES = frozenset(
+    f"{prefix}{name}"
+    for prefix in ("", "etc/")
+    for name in ("utc", "uct", "universal", "zulu", "gmt", "gmt0", "gmt+0", "gmt-0", "greenwich")
+)
 _PLACEHOLDERS = tuple(re.compile(rf"\${name}(?![A-Za-z0-9_])") for name in ("start", "end"))
 
 
@@ -488,10 +497,16 @@ def _no_line_breaks(text: str) -> str:
 
 
 def parse_task_name(value) -> str:
-    """A task name: at most 128 characters, no line breaks, usable as a tag value."""
+    """A task name: at most 128 characters and a tag value the database accepts."""
     text = _no_line_breaks(_text(value))
     if len(text) > MAX_TASK_NAME_LENGTH:
         raise ValueError(f"must be at most {MAX_TASK_NAME_LENGTH} characters")
+    if "\t" in text or text.endswith("\\"):
+        raise ValueError("must not contain a tab or end with a backslash")
+    try:
+        text.encode()
+    except UnicodeEncodeError:
+        raise ValueError("must be text that can be stored as UTF-8") from None
     return text
 
 
@@ -533,7 +548,7 @@ def parse_tag_columns(value) -> tuple[str, ...]:
 def parse_zone(value) -> tzinfo:
     """A time zone by IANA name; UTC needs no time zone database."""
     name = _text(value).strip()
-    if name.upper() == "UTC":
+    if name.lower() in UTC_ZONE_NAMES:
         return timezone.utc
     try:
         return ZoneInfo(name)
@@ -542,11 +557,8 @@ def parse_zone(value) -> tzinfo:
 
 
 def is_utc_zone(zone: tzinfo) -> bool:
-    """Does the zone keep a zero offset all year?"""
-    return all(
-        datetime(UTC_CHECK_YEAR, month, 1, tzinfo=zone).utcoffset() == timedelta(0)
-        for month in (1, 7)
-    )
+    """Is the zone UTC? ``parse_zone`` gives it for every name of UTC; a zone with a zero offset today is not."""
+    return zone == timezone.utc
 
 
 def _whole_seconds(value: timedelta) -> bool:
@@ -798,10 +810,8 @@ class Grid:
         local = (_EPOCH_UTC + timedelta(microseconds=ns // 1000)).astimezone(self.zone)
         return (local.date() - _EPOCH_DATE).days
 
-    def floor(self, ns: int) -> int:
-        """The newest boundary not after ``ns``."""
-        if not self._local:
-            return ns - ns % self._interval_ns
+    def _window_day(self, ns: int) -> int:
+        """The index of the local day that starts the window holding ``ns``."""
         step = self._days
         index = self._day_index(ns)
         index -= index % step
@@ -809,13 +819,20 @@ class Grid:
             index += step
         while self._day_start(index) > ns:
             index -= step
-        return self._day_start(index)
+        return index
+
+    def floor(self, ns: int) -> int:
+        """The newest boundary not after ``ns``."""
+        if not self._local:
+            return ns - ns % self._interval_ns
+        return self._day_start(self._window_day(ns))
 
     def advance(self, boundary: int, count: int) -> int:
         """The boundary ``count`` intervals after ``boundary`` (before it when negative)."""
         if not self._local:
             return boundary + count * self._interval_ns
-        return self._day_start(self._day_index(boundary) + count * self._days)
+        # Counted from the day of the window: a day missing from the calendar starts at the instant of the next one.
+        return self._day_start(self._window_day(boundary) + count * self._days)
 
 
 def last_boundary(grid: Grid, now_ns: int, offset: timedelta) -> int:
@@ -872,9 +889,10 @@ def window_parameters(window: Window) -> dict[str, str]:
 def normalize_sql(sql: str) -> str:
     """The query without surrounding whitespace and trailing semicolons."""
     body = sql.strip()
-    while body.endswith(";"):
-        body = body[:-1].rstrip()
-    return body
+    end = len(body)
+    while end and (body[end - 1] == ";" or body[end - 1].isspace()):
+        end -= 1
+    return body[:end]
 
 
 def quote_identifier(name: str) -> str:
@@ -883,22 +901,44 @@ def quote_identifier(name: str) -> str:
 
 
 def run_query(influxdb3_local, sql: str, args: dict | None = None, database: str | None = None) -> list[dict]:
-    """Run a query; the database argument is passed only when one is set."""
+    """Run a query; the database argument is passed only when one is set.
+
+    Raises:
+        ConfigError: The engine cannot query a database other than the trigger's.
+    """
     kwargs = {"database": database} if database else {}
-    if args is None:
-        return influxdb3_local.query(sql, **kwargs)
-    return influxdb3_local.query(sql, args, **kwargs)
+    try:
+        if args is None:
+            return influxdb3_local.query(sql, **kwargs)
+        return influxdb3_local.query(sql, args, **kwargs)
+    except TypeError as error:
+        # An engine before 3.10.0 has no database argument and refuses the call itself.
+        if not kwargs or "database" not in str(error):
+            raise
+        raise ConfigError(
+            f"Reading the database {database!r} needs InfluxDB 3.10.0 or later: on an older server leave "
+            "source_database unset, and leave target_database unset when it is the trigger's database or send a "
+            "backfill into it with force"
+        ) from error
 
 
 def table_exists(influxdb3_local, table: str, database: str | None = None) -> bool:
-    """Does the database hold the table? The catalog is read on every call."""
-    return table in get_table_names(influxdb3_local, database=database, use_cache=False)
+    """Does the database hold the user table? A database that does not exist yet holds none."""
+    try:
+        rows = run_query(influxdb3_local, "SHOW TABLES", None, database)
+    except Exception as error:
+        if MISSING_DATABASE in str(error):
+            return False
+        raise
+    return any(row["table_schema"] == TABLE_SCHEMA and row["table_name"] == table for row in rows)
 
 
 def _read_or_none(influxdb3_local, table: str, database: str | None, sql: str, args: dict) -> list[dict] | None:
     """The rows of a query over ``table``, or ``None`` when the table does not exist."""
     try:
         return run_query(influxdb3_local, sql, args, database)
+    except ConfigError:
+        raise
     except Exception:
         if table_exists(influxdb3_local, table, database):
             raise
@@ -942,7 +982,7 @@ def history_exists(influxdb3_local, settings: Settings) -> bool:
 def resolve_start(
     influxdb3_local, settings: Settings, grid: Grid, end_boundary: int, now_ns: int
 ) -> tuple[int, str | None]:
-    """Where a run continues, and a warning when it had to fall back to the last interval.
+    """Where a run continues, and a warning when it falls back to the last interval or has to wait.
 
     Raises:
         ConfigError: No checkpoint within the lookback, older history exists and
@@ -950,6 +990,8 @@ def resolve_start(
     """
     checkpoint = read_checkpoint(influxdb3_local, settings, now_ns)
     if checkpoint is not None:
+        if checkpoint > now_ns:
+            return checkpoint, f"The checkpoint {format_utc(checkpoint)} is in the future; nothing is processed until then"
         return checkpoint, None
     if settings.on_stale_checkpoint == ON_STALE_FAIL and history_exists(influxdb3_local, settings):
         raise ConfigError(
@@ -980,14 +1022,26 @@ def reads_target_table(influxdb3_local, settings: Settings, window: Window) -> b
 
 
 def count_target_rows(influxdb3_local, settings: Settings, window: Window) -> int:
-    """How many rows the target table holds in the window; 0 when the table does not exist."""
+    """How many rows the target table holds in the window; 0 when the table does not exist.
+
+    Raises:
+        ConfigError: The rows cannot be counted.
+    """
     sql = (
         f"SELECT count(*) AS n FROM {quote_identifier(settings.target_table)} "
         "WHERE time >= $start AND time < $end"
     )
-    rows = _read_or_none(
-        influxdb3_local, settings.target_table, settings.target_database, sql, window_parameters(window)
-    )
+    try:
+        rows = _read_or_none(
+            influxdb3_local, settings.target_table, settings.target_database, sql, window_parameters(window)
+        )
+    except ConfigError:
+        raise
+    except Exception as error:
+        raise ConfigError(
+            f"Cannot count the rows of the target table {settings.target_table!r}: {describe_error(error)}; "
+            "fix the cause or use force to skip the check"
+        ) from error
     return rows[0]["n"] if rows else 0
 
 
@@ -1024,6 +1078,23 @@ def wrap_query(sql: str, max_rows: int) -> str:
         f"SELECT * FROM (\n{normalize_sql(sql)}\n) AS q "
         f"WHERE time >= $start AND time < $end LIMIT {max_rows + 1}"
     )
+
+
+def check_time_column(influxdb3_local, settings: Settings, window: Window) -> None:
+    """Ask the engine for the type of the result's ``time`` column; the query reads no rows.
+
+    Raises:
+        ChunkError: The column does not hold nanosecond timestamps.
+        ConfigError: The engine cannot query the source database.
+    """
+    sql = (
+        "SELECT arrow_cast(arrow_typeof(max(time)), 'Utf8') AS type "
+        f"FROM (\n{normalize_sql(settings.query)}\n) AS q WHERE false"
+    )
+    rows = run_query(influxdb3_local, sql, window_parameters(window), settings.source_database)
+    time_type = rows[0]["type"]
+    if not time_type.startswith(NANOSECOND_TIMESTAMP_TYPES):
+        raise ChunkError(f"the time column must hold nanosecond timestamps, got {time_type}")
 
 
 def one_line(text: str) -> str:
@@ -1255,9 +1326,10 @@ def run_task(
     Raises:
         ConfigError: The run is refused before any chunk: a stale checkpoint under
             ``fail``, a backfill range without a complete window, windows outside
-            the time InfluxDB stores, rows already in the target table, or a query
-            that reads its own target table. An error
-            while reading the history or counting rows is raised as it is.
+            the time InfluxDB stores, rows already in the target table or rows that
+            cannot be counted, a query that reads its own target table in one of the
+            windows, or an engine that cannot read another database. An error while
+            reading the history is raised as it is.
     """
     now_ns = time.time_ns() if now_ns is None else now_ns
     dry_run = bool(call and call.dry_run)
@@ -1291,7 +1363,11 @@ def run_task(
         refuse_written_windows(influxdb3_local, settings, windows)
     started = time.monotonic()
     try:
-        reads_itself = reads_target_table(influxdb3_local, settings, windows[0])
+        check_time_column(influxdb3_local, settings, windows[0])
+        # The plan depends on the window: a constant condition on $start or $end can leave a table out of it.
+        reads_itself = any(reads_target_table(influxdb3_local, settings, window) for window in windows)
+    except ConfigError:
+        raise
     except Exception as error:
         failure = ChunkResult(windows[0], STATUS_FAILED, error=describe_error(error))
         result.next_start = windows[0][0]

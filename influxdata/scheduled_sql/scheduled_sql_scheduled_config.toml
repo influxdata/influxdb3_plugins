@@ -8,7 +8,7 @@
 # Durations are a whole number with a unit: us, ms, s, min, h, d or w (1min, not 1m).
 
 ########## Required parameters (set in this file or in another source) ##########
-# Identifier of the task: the task tag of every history row and the key of the checkpoint. At most 128 characters, no line breaks
+# Identifier of the task: the task tag of every history row and the key of the checkpoint. At most 128 characters, no line breaks or tabs, no backslash at the end
 #task_name = "requests_per_minute"
 # SQL run once per window. It must contain $start and $end, which are bound to the window bounds (RFC 3339 UTC strings).
 # The query restricts time to [$start, $end) itself. The result needs a column named time.
@@ -41,7 +41,8 @@
 # How far back the history is searched for the checkpoint: at least twice interval, at most 213503d. Default: the larger of "2d" and twice interval
 #checkpoint_lookback = "2d"
 # What to do when no chunk succeeded within checkpoint_lookback: "last_interval" processes the last complete interval
-# and warns; "fail" refuses the run unless there is no history at all. Default: "last_interval"
+# and warns; "fail" refuses the run unless no chunk of a scheduled run or a run request has ever succeeded.
+# Default: "last_interval"
 #on_stale_checkpoint = "last_interval"
 # IANA time zone whose local midnight starts a window; a zone other than UTC needs an interval of whole days. Default: "UTC"
 #timezone = "UTC"

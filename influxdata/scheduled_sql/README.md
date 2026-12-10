@@ -2,7 +2,8 @@
 
 ⚡ scheduled, http 🏷️ transformation, sql, aggregation, backfill, scheduling 🔧 InfluxDB 3 Core, InfluxDB 3 Enterprise
 
-> **Note:** This plugin requires InfluxDB 3.8.2 or later. The `source_database` setting requires InfluxDB 3.10.0 or later.
+> **Note:** This plugin requires InfluxDB 3.8.2 or later. The `source_database` setting requires InfluxDB 3.10.0 or
+> later, and so does a backfill without `force` into `target_database`.
 
 ## Description
 
@@ -37,18 +38,26 @@ named in the error when it comes from trigger arguments, the TOML file, the JSON
 with the plugin's prefix that names no setting a request may set is refused too; other headers are ignored.
 
 Priority, lowest first: environment variables, trigger arguments, the TOML file, the JSON body, headers, the query
-string. A configuration error refuses the whole run before any query or write.
+string. A configuration error refuses the whole run before any write; an error in the settings themselves is found
+before any query.
 
 Each trigger type reads only its own settings. `raise_on_failure` belongs to the scheduled trigger; the call
 parameters `action`, `start`, `end`, `force`, `dry_run` and `sample` belong to the HTTP trigger and are sent only in
 the request body.
 
 A request may set `task_name`, `interval`, `timezone`, `query`, `source_database`, `target_database`, `target_table`
-and `tag_columns` only when no trigger argument, TOML file or environment variable sets them; it cannot change one
-that is set. Leave them out of the trigger to let a request supply them, which also lets any caller of the endpoint run
-SQL with the plugin's rights. `source_database` and `target_database` default to the trigger's database, yet a request
-may still set them: set both in the trigger arguments, the TOML file or the environment to keep a request from reading
-or writing another database. `config_file_path` is never accepted from a request.
+and `tag_columns` only when no trigger argument, TOML file or environment variable sets them; a request that sends one
+that is set is refused, even with the same value. Leave them out of the trigger to let a request supply them, which
+also lets any caller of the endpoint run SQL with the plugin's rights. `source_database` and `target_database` default
+to the trigger's database, yet a request may still set them: set both in the trigger arguments, the TOML file or the
+environment to keep a request from reading or writing another database. On a server before 3.10.0 set only
+`target_database`: `source_database` cannot be used there, and a request that sets it is refused. An empty value in
+trigger arguments, the TOML file or the environment sets nothing, so a request may still set that key; to keep
+`tag_columns` empty, write `tag_columns = []` in the TOML file. `config_file_path` is never accepted from a request.
+
+Every other setting (`offset`, `chunk_size`, `max_chunks_per_run`, `max_rows`, `checkpoint_lookback` and
+`on_stale_checkpoint`) may be set by a request whatever the trigger sets, so a caller of the endpoint can raise the
+limits up to their maximum values.
 
 ### Plugin metadata
 
@@ -66,6 +75,8 @@ display and configure the plugin.
   string (`host region`); a real list in the TOML file and the JSON body. Do not put a comma in a trigger argument
   set with the CLI: it splits the arguments at commas.
 - **Boolean:** `true` or `false`.
+- **Timestamp** (`start`, `end`): RFC 3339, for example `2026-11-01T00:00:00Z`. A value without an offset, or a date
+  without a time, is read as UTC, whatever `timezone` is.
 
 ### Scheduled trigger parameters
 
@@ -73,8 +84,8 @@ display and configure the plugin.
 
 | Parameter | Type | Default | Description |
 | ----------- | ------ | --------- | ------------- |
-| `task_name` | string | required | Identifier of the task: the `task` tag of every history row and the key of the checkpoint. A non-empty string of at most 128 characters without line breaks. |
-| `query` | string | required | SQL run once per window. It must contain the placeholders `$start` and `$end`, bound to the window bounds as RFC 3339 UTC strings; the query itself restricts `time` to `[$start, $end)`. The result needs a column named `time`. |
+| `task_name` | string | required | Identifier of the task: the `task` tag of every history row and the key of the checkpoint. A non-empty string of at most 128 characters without line breaks or tabs that does not end with a backslash. |
+| `query` | string | required | SQL run once per window. It must contain the placeholders `$start` and `$end`, bound to the window bounds as RFC 3339 UTC strings; the query itself restricts `time` to `[$start, $end)`. The result needs a column named `time` that holds nanosecond timestamps. |
 | `interval` | duration | required | Window step. Boundaries are multiples of it counted from 1970-01-01 UTC; with a `timezone` other than UTC they start at local midnight, counted in days from 1970-01-01. Greater than 0, at most `213503d` and a whole number of seconds. With a `timezone` other than UTC, a whole number of days. |
 | `target_table` | string | required | Table the result rows are written to. Not `scheduled_sql_runs`; no line breaks, no leading `#`, no backslash. The query must not read it when the source and target databases are the same. |
 
@@ -90,22 +101,23 @@ display and configure the plugin.
 | `max_chunks_per_run` | integer | `24` | Most chunks processed by one run, from 1 to 1000. The next run continues from the checkpoint. |
 | `max_rows` | integer | `100000` | Most result rows per chunk, from 1 to 1000000. A chunk with more rows fails and writes nothing. |
 | `checkpoint_lookback` | duration | the larger of `2d` and twice `interval` | How far back the history is searched for the checkpoint, by the time the chunk ran. At least twice `interval`, at most `213503d`. |
-| `on_stale_checkpoint` | string | `last_interval` | What to do when no chunk succeeded within `checkpoint_lookback`: `last_interval` processes the last complete interval and logs a warning; `fail` refuses the run, unless there is no history at all (the first run), which still processes the last complete interval. |
+| `on_stale_checkpoint` | string | `last_interval` | What to do when no chunk succeeded within `checkpoint_lookback`: `last_interval` processes the last complete interval and logs a warning; `fail` refuses the run, unless no chunk of a scheduled run or a `run` request has ever succeeded (the first run), which still processes the last complete interval. |
 | `timezone` | string | `UTC` | IANA time zone (for example `Europe/Berlin`) whose local midnight starts a window. A zone other than UTC needs an `interval` of whole days. |
 | `raise_on_failure` | boolean | `false` | `true` raises an error after a failed chunk is recorded, or when a history row cannot be written, so the trigger's `error_behavior` applies. `false` logs the failure and ends the run. |
 | `config_file_path` | string | none | Path of a `.toml` file, absolute or relative to the plugin directory, read on every run. Set it only in trigger arguments or in the `INFLUXDB3_SCHEDULED_SQL_CONFIG_FILE_PATH` environment variable. |
 
 ### HTTP trigger parameters
 
-The request is a `POST` with a JSON body. The settings below may also be sent in headers and the query string.
+The request is a `POST` with a JSON body. The settings below, except `config_file_path`, may also be sent in headers
+and the query string.
 
 #### Call parameters (request body only)
 
 | Parameter | Type | Default | Description |
 | ----------- | ------ | --------- | ------------- |
 | `action` | string | required | `run` continues from the checkpoint to the newest window boundary and moves the checkpoint. `backfill` processes `[start, end)` and leaves the checkpoint where it is. |
-| `start` | RFC 3339 timestamp | none | Start of the range of a backfill, rounded down to a window boundary. Between 1677-09-21T00:12:44Z and 2262-04-11T23:47:16Z. Required with `backfill`, not allowed with `run`. |
-| `end` | RFC 3339 timestamp | none | End (exclusive) of the range of a backfill, rounded down to a window boundary and capped at the newest boundary. Between 1677-09-21T00:12:44Z and 2262-04-11T23:47:16Z. A range that is empty after rounding is refused. Required with `backfill`, not allowed with `run`. |
+| `start` | RFC 3339 timestamp | none | Start of the range of a backfill, read as UTC when it has no offset and rounded down to a window boundary. Between 1677-09-21T00:12:44Z and 2262-04-11T23:47:16Z. Required with `backfill`, not allowed with `run`. |
+| `end` | RFC 3339 timestamp | none | End (exclusive) of the range of a backfill, read as UTC when it has no offset, rounded down to a window boundary and capped at the newest boundary. Between 1677-09-21T00:12:44Z and 2262-04-11T23:47:16Z. A range that is empty after rounding is refused. Required with `backfill`, not allowed with `run`. |
 | `force` | boolean | `false` | `true` lets a backfill process chunks whose window already has rows in the target table. Only with `backfill`. |
 | `dry_run` | boolean | `false` | `true` runs everything except the writes of result rows and history rows and moves no checkpoint; the response describes every chunk. |
 | `sample` | integer | `0` | With `dry_run`, how many rows of each chunk the response returns as they would be written: the first rows by time, then by tag values. From 0 to 100. Only with `dry_run`. The rows contain values from the tables. |
@@ -114,8 +126,8 @@ The request is a `POST` with a JSON body. The settings below may also be sent in
 
 | Parameter | Type | Default | Description |
 | ----------- | ------ | --------- | ------------- |
-| `task_name` | string | required | Identifier of the task: the `task` tag of every history row and the key of the checkpoint. A non-empty string of at most 128 characters without line breaks. Use the same name for both triggers of one task. A request may set it only if no lower layer does. |
-| `query` | string | required | SQL run once per window. It must contain `$start` and `$end`, bound to the window bounds as RFC 3339 UTC strings; the query itself restricts `time` to `[$start, $end)`. The result needs a column named `time`. A request may set it only if no lower layer does; with it any caller of the endpoint can run SQL with the plugin's rights. |
+| `task_name` | string | required | Identifier of the task: the `task` tag of every history row and the key of the checkpoint. A non-empty string of at most 128 characters without line breaks or tabs that does not end with a backslash. Use the same name for both triggers of one task. A request may set it only if no lower layer does. |
+| `query` | string | required | SQL run once per window. It must contain `$start` and `$end`, bound to the window bounds as RFC 3339 UTC strings; the query itself restricts `time` to `[$start, $end)`. The result needs a column named `time` that holds nanosecond timestamps. A request may set it only if no lower layer does; with it any caller of the endpoint can run SQL with the plugin's rights. |
 | `interval` | duration | required | Window step. Boundaries are multiples of it counted from 1970-01-01 UTC; with a `timezone` other than UTC they start at local midnight, counted in days from 1970-01-01. Greater than 0, at most `213503d` and a whole number of seconds. With a `timezone` other than UTC, a whole number of days. A request may set it only if no lower layer does. |
 | `target_table` | string | required | Table the result rows are written to. Not `scheduled_sql_runs`; no line breaks, no leading `#`, no backslash. The query must not read it when the source and target databases are the same. A request may set it only if no lower layer does. |
 
@@ -123,7 +135,7 @@ The request is a `POST` with a JSON body. The settings below may also be sent in
 
 | Parameter | Type | Default | Description |
 | ----------- | ------ | --------- | ------------- |
-| `target_database` | string | trigger's database | Database the result rows are written to. A database that does not exist is created by the first write. A request may set it only if no lower layer does. |
+| `target_database` | string | trigger's database | Database the result rows are written to. A database that does not exist is created by the first write. A backfill into it without `force` requires InfluxDB 3.10.0 or later. A request may set it only if no lower layer does. |
 | `source_database` | string | trigger's database | Database the query reads from. Requires InfluxDB 3.10.0 or later. A request may set it only if no lower layer does. |
 | `tag_columns` | string/list | none | Result columns written as tags; every other column except `time` is a field. A column named here that the result lacks fails the chunk; `time` cannot be named. Tag values are written as strings, and an empty tag value is left out like NULL. A list in the TOML file and the JSON body, a space-separated string elsewhere. A request may set it only if no lower layer does. |
 | `offset` | duration | `1min` | How long to wait for late data: the last window ends at the newest boundary not later than now minus `offset`. At least `2s`, at most `213503d`. |
@@ -131,7 +143,7 @@ The request is a `POST` with a JSON body. The settings below may also be sent in
 | `max_chunks_per_run` | integer | `24` | Most chunks processed by one request, from 1 to 1000. A request that stops at the limit returns `next_start`. |
 | `max_rows` | integer | `100000` | Most result rows per chunk, from 1 to 1000000. A chunk with more rows fails and writes nothing. |
 | `checkpoint_lookback` | duration | the larger of `2d` and twice `interval` | How far back the history is searched for the checkpoint, by the time the chunk ran. At least twice `interval`, at most `213503d`. |
-| `on_stale_checkpoint` | string | `last_interval` | What to do when no chunk succeeded within `checkpoint_lookback`: `last_interval` processes the last complete interval and logs a warning; `fail` refuses the run, unless there is no history at all (the first run), which still processes the last complete interval. |
+| `on_stale_checkpoint` | string | `last_interval` | What to do when no chunk succeeded within `checkpoint_lookback`: `last_interval` processes the last complete interval and logs a warning; `fail` refuses the run, unless no chunk of a scheduled run or a `run` request has ever succeeded (the first run), which still processes the last complete interval. |
 | `timezone` | string | `UTC` | IANA time zone (for example `Europe/Berlin`) whose local midnight starts a window. A zone other than UTC needs an `interval` of whole days. A request may set it only if no lower layer does. |
 | `config_file_path` | string | none | Path of a `.toml` file, absolute or relative to the plugin directory, read on every request. Set it only in trigger arguments or in the `INFLUXDB3_SCHEDULED_SQL_CONFIG_FILE_PATH` environment variable. |
 
@@ -188,6 +200,10 @@ The checkpoint of a task is the largest `window_end` of its `success` rows with 
 `checkpoint_lookback`. A backfill does not move it. The `error` field can hold a fragment of the query or a value from a
 table, so give the history table the same access as the source data.
 
+History rows expire with the retention period of the trigger's database. Keep that period longer than
+`checkpoint_lookback`: a task whose history rows have all expired starts again as on its first run, also when
+`on_stale_checkpoint` is `fail`.
+
 ## How it works
 
 ### Windows and chunks
@@ -197,6 +213,11 @@ local midnights of every Nth day. A run covers the windows from the checkpoint t
 now minus `offset`, in chunks of at most `chunk_size`, oldest first, at most `max_chunks_per_run` chunks, and stops at
 the first failure. A trigger that fires more often than `interval` simply finds nothing new on most ticks.
 
+Before the first chunk of a run the plugin asks the engine, without reading rows, for the type of the result's `time`
+column and, when the source and target databases are the same, for the tables the query reads in the chunks of the
+run. The engine plans the query at that moment: a query whose plan changes while the run goes on, such as one with a
+condition on `now()`, is not covered by the check of the tables.
+
 For each chunk the plugin runs your query wrapped as
 `SELECT * FROM (<query>) AS q WHERE time >= $start AND time < $end LIMIT <max_rows + 1>`, converts the rows, writes them, and
 then records the chunk in the history table. Rows whose `time` is outside the window are dropped without notice, which
@@ -204,9 +225,10 @@ removes the incomplete bucket of a neighboring window.
 
 ### First run and a stale checkpoint
 
-With no history at all, a run processes the last complete interval and logs a warning. When history exists but no chunk
-succeeded within `checkpoint_lookback`, `on_stale_checkpoint` decides: `last_interval` does the same and the gap is
-skipped (fill it with a backfill); `fail` refuses the run with an error.
+A task is on its first run until a chunk of a scheduled run or a `run` request succeeds; failed chunks and backfills
+in its history do not count. A first run processes the last complete interval and logs a warning. When a chunk did
+succeed, but none within `checkpoint_lookback`, `on_stale_checkpoint` decides: `last_interval` does the same and the gap
+is skipped (fill it with a backfill); `fail` refuses the run with an error.
 
 Until a chunk succeeds there is no checkpoint, so a failed window is not repeated: each run takes the last complete
 interval at that moment. Fill the windows missed this way with a backfill.
@@ -234,12 +256,13 @@ failure.
 
 ### Failures
 
-A chunk that fails (a query error, a result over `max_rows`, no `time` column, a missing tag column, a value that cannot
-be written, a type conflict) is recorded as `failed` with its error, nothing of it is written to the target table, and
-the run stops. The next run repeats that chunk; before the task's first successful chunk it takes the last complete
-interval instead (see "First run and a stale checkpoint"). Fix the query, or wait until `checkpoint_lookback` has
-passed: then `last_interval` moves on to the last interval and the older gap is skipped with a warning. A query that
-reads its own target table, or that does not contain `$start` and `$end`, is refused before any chunk runs.
+A chunk that fails (a query error, a result over `max_rows`, no `time` column or one that does not hold nanosecond
+timestamps, a missing tag column, a value that cannot be written, a type conflict) is recorded as `failed` with its
+error, nothing of it is written to the target table, and the run stops. The next run repeats that chunk; before the
+task's first successful chunk it takes the last complete interval instead (see "First run and a stale checkpoint").
+Fix the query, or wait until `checkpoint_lookback` has passed: then `last_interval` moves on to the last interval and
+the older gap is skipped with a warning. A query that does not contain `$start` and `$end`, or that reads its own
+target table in any chunk of the run as the engine plans it at the start of the run, is refused before any chunk runs.
 
 ### Choosing settings
 
@@ -263,15 +286,22 @@ reads its own target table, or that does not contain `$start` and `$end`, is ref
 By default windows lie on the UTC grid. With `timezone` and an `interval` of whole days, a window starts at local
 midnight, so a day with a daylight saving change lasts 23 or 25 hours. If a local midnight does not exist or happens
 twice, the day starts at the first such instant. Any `timezone` other than UTC with a shorter `interval` is refused.
+UTC may also be named `Etc/UTC`, `GMT` or `Zulu`; a zone whose offset is zero today, such as `Africa/Abidjan`, is still
+a zone of its own.
 An interval of `7d` counts days from 1970-01-01, which was a Thursday, so weeks do not start on Monday; months are not
 supported. Cron triggers run in UTC; use an `every:` trigger spec and let the plugin work out the windows.
 
 ## Query rules
 
 - The query must contain `$start` and `$end` and restrict `time` to `[$start, $end)` itself; aggregates over the window
-  need that bound to read only the window. The plugin binds both as RFC 3339 UTC strings through query parameters.
-- Return a column named `time` with timestamps. A query with time buckets (`date_bin`) must use buckets that divide
-  `interval`.
+  need that bound to read only the window. The plugin binds both as RFC 3339 UTC strings through query parameters. It
+  only looks for the two names in the text: a placeholder inside a comment or a string passes the check and binds
+  nothing.
+- The query may end with a `;` or with a comment, but not with a comment after the `;` (`...; -- note`): that fails
+  every chunk.
+- Return a column named `time` with nanosecond timestamps; a `time` of another type, such as an integer or a timestamp
+  in seconds, fails the first chunk of the run (the table below shows the cast). A query with time buckets
+  (`date_bin`) must use buckets that divide `interval`.
 - A query without time buckets, such as a percentile over the whole window, depends on `chunk_size`: with a
   `chunk_size` larger than `interval` it returns one point per chunk instead of one per window.
 - Plugin queries return only a few types: integers, floats, booleans, strings and nanosecond timestamps. Cast the rest:
@@ -467,7 +497,8 @@ curl -s -X POST "http://localhost:8181/api/v3/engine/scheduled_sql" \
 The status is `200`; a failed chunk gives `500` with the error in its entry (a history row that cannot be written gives
 `500` with a top-level `error`), an unusable or refused request `400` with `{"error": "..."}`, and an unexpected error
 `500` with a message that points to the log of the run. A call to `run` with nothing new to process returns an empty
-`chunks` list.
+`chunks` list. An error text can hold the query, the name of a database or the path of the TOML file, so give access
+to the endpoint only to callers who may see them.
 
 ### Example 3: Backfill a week and check it first with a dry run
 
@@ -518,7 +549,7 @@ continue. A backfill over windows that already have rows is refused until `"forc
 ### Logging
 
 Every log line starts with the run's ID in brackets. Information lines report processed windows, warnings report
-skipped rows and a missing checkpoint, and errors report refused runs and failed chunks.
+skipped rows, a missing checkpoint and a checkpoint in the future, and errors report refused runs and failed chunks.
 
 ### Main functions
 
@@ -533,7 +564,8 @@ Loads the settings and the call parameters and runs `run` or `backfill`. It retu
 
 #### `run_task(...)`
 
-Cuts the range into chunks, checks the target table of a backfill, runs the chunks in order and records each one.
+Cuts the range into chunks, checks the target table of a backfill and the query (the type of its `time` column, the
+tables it reads), runs the chunks in order and records each one.
 
 #### `process_chunk(...)`
 
@@ -555,6 +587,8 @@ raising.
 - **`The checkpoint is older than checkpoint_lookback`:** `on_stale_checkpoint` is `fail` and the last successful chunk
   is older than the lookback. Raise `checkpoint_lookback`, or fill the gap with a backfill and then run once with
   `on_stale_checkpoint` set to `last_interval` (a request may set it), which moves the checkpoint forward.
+- **`The checkpoint ... is in the future`:** the history holds a successful chunk whose window ends later than now: the
+  server clock moved back, or something other than this plugin wrote the row. The task continues when that time comes.
 - **`The history table scheduled_sql_runs holds a window_end of type ...`:** something other than this plugin wrote
   the history table first, so its `window_end` column is not an integer, and every run of the task is refused. A column
   type cannot change: delete the table. It holds the checkpoints of every task in the database, so each task then
@@ -567,6 +601,10 @@ raising.
 - **`The query reads the target table`:** the query reads the table it writes to in the same database; read another
   table or write to another one. The check runs only when the source and target databases are both set to the same
   name or both left at the trigger's database.
+- **`Cannot count the rows of the target table`:** the check of a backfill for written windows failed, and the text
+  names the cause. Fix the cause, or skip the check with `"force": true`.
+- **`the time column must hold nanosecond timestamps, got Int64`:** return `time` as a nanosecond timestamp, not as an
+  integer, a string or a timestamp of another unit; the table under "Query rules" shows the cast.
 - **`the column 'x' from tag_columns is missing from the result`:** name a column the query returns.
 - **`more than max_rows`:** narrow the window with a smaller `interval` or `chunk_size`, aggregate, or raise `max_rows`.
 - **`two rows share the time`:** group the query so that each time and tag combination appears once, or move a column to
@@ -576,7 +614,9 @@ raising.
   `task_name`.
 - **A query with commas fails to load from trigger arguments:** the CLI splits at commas; use the TOML file or the HTTP
   API.
-- **`source_database` has no effect or fails:** it needs InfluxDB 3.10.0 or later.
+- **`Reading the database ... needs InfluxDB 3.10.0 or later`:** the server is older. Leave `source_database` unset.
+  Leave `target_database` unset too when it names the trigger's database; a backfill into another database needs
+  `"force": true`.
 - **The history table grows:** a chunk that keeps failing adds a `failed` row on every tick until the cause is fixed.
 - **A result column or table name is refused by the line protocol builder:** see "Names and types" under "Query rules".
 

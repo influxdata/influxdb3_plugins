@@ -458,7 +458,7 @@
                 "docs_file_link": "https://github.com/influxdata/influxdb3_plugins/blob/main/influxdata/scheduled_sql/README.md",
                 "required_plugins": [],
                 "required_libraries": ["influxdata-plugin-utils>=0.6.0", "tzdata"],
-                "last_update": "2026-12-06",
+                "last_update": "2026-12-10",
                 "trigger_types_supported": ["scheduler", "http"]
             }
         ]

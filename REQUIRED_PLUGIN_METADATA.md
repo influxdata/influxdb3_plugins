@@ -59,8 +59,9 @@ Each argument in the `*_config` arrays must include:
 - **example**: An example value. For an argument with a fixed default, use the default value; without a default, or
   with a default derived from another setting, use a realistic value
 - **description**: A clear description of the argument's purpose
-- **required**: Boolean indicating whether the argument is mandatory. A setting that another source (trigger
-  arguments, a TOML file, environment variables or the request) can supply is `false`
+- **required**: Boolean indicating whether the argument is mandatory. For an HTTP trigger, a setting that either the
+  trigger arguments or the request can supply is `false` in both `http_args_config` and `http_body_config`. A TOML
+  file or an environment variable does not make a setting optional
 
 **Important**: The header structure must comply with valid JSON format.
 

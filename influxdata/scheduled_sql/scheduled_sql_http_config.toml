@@ -9,10 +9,11 @@
 # A request may set a setting in its JSON body, in X-Influxdb3-Scheduled-Sql-<Setting> headers or in the query string.
 # task_name, interval, timezone, query, source_database, target_database, target_table and tag_columns may be left out here
 # and sent in the request, but a request cannot change one that is set here, in the trigger arguments or in the environment.
+# An empty value sets nothing, so a request may still set that key; tag_columns = [] keeps the tags empty.
 # Durations are a whole number with a unit: us, ms, s, min, h, d or w (1min, not 1m).
 
 ########## Required once all layers are merged ##########
-# Identifier of the task: the task tag of every history row and the key of the checkpoint. At most 128 characters, no line breaks.
+# Identifier of the task: the task tag of every history row and the key of the checkpoint. At most 128 characters, no line breaks or tabs, no backslash at the end.
 # Use the same name as the scheduled trigger of this task, and create both triggers in one database, to share the checkpoint
 #task_name = "requests_per_minute"
 # SQL run once per window. It must contain $start and $end, which are bound to the window bounds (RFC 3339 UTC strings).
@@ -30,7 +31,8 @@
 #target_table = "requests_per_minute"
 
 ########## Optional parameters ##########
-# Database the result rows are written to. Default: the trigger's database
+# Database the result rows are written to; a backfill into it without force needs InfluxDB 3.10.0 or later.
+# Default: the trigger's database
 #target_database = "analytics"
 # Database the query reads from (InfluxDB 3.10.0 or later). Default: the trigger's database
 #source_database = "metrics"
@@ -47,7 +49,8 @@
 # How far back the history is searched for the checkpoint: at least twice interval, at most 213503d. Default: the larger of "2d" and twice interval
 #checkpoint_lookback = "2d"
 # What to do when no chunk succeeded within checkpoint_lookback: "last_interval" processes the last complete interval
-# and warns; "fail" refuses the run unless there is no history at all. Default: "last_interval"
+# and warns; "fail" refuses the run unless no chunk of a scheduled run or a run request has ever succeeded.
+# Default: "last_interval"
 #on_stale_checkpoint = "last_interval"
 # IANA time zone whose local midnight starts a window; a zone other than UTC needs an interval of whole days. Default: "UTC"
 #timezone = "UTC"

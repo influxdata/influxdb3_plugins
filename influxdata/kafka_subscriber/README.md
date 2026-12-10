@@ -314,7 +314,8 @@ All file paths in the plugin (configuration file, TLS certificates) follow the s
 - **Absolute paths** (e.g., `/etc/kafka/config.toml`) are used as-is
 - **Relative paths** (e.g., `config.toml`, `certs/ca.crt`) are resolved against the plugin directory, taken from `PLUGIN_DIR`, then `INFLUXDB3_PLUGIN_DIR`, then the parent of `VIRTUAL_ENV`
 
-If you specify a relative path and none of these directories can be resolved, the plugin returns an error.
+If `PLUGIN_DIR` is set, the plugin uses it without checking the other directories.
+If `PLUGIN_DIR` isn't set and the file isn't found in `INFLUXDB3_PLUGIN_DIR` or the parent of `VIRTUAL_ENV`, the plugin returns an error.
 
 #### Example TOML configuration
 

@@ -13,6 +13,7 @@ The Kafka Subscriber Plugin enables real-time ingestion of Kafka messages into I
 ## Configuration
 
 When you create a trigger with the CLI, pass plugin settings as comma-separated `key=value` pairs to `--trigger-arguments`.
+A value can't contain a comma.
 For the HTTP API, use the `trigger_arguments` field.
 This plugin supports TOML configuration files for complex mapping scenarios, which can be specified using the `config_file_path` parameter.
 
@@ -305,17 +306,18 @@ See examples 11–14 in [kafka_config_example.toml](kafka_config_example.toml).
 
 ### File path resolution
 
-These paths refer to files on the server running InfluxDB, not the computer running the CLI.
-For a container deployment, make the files available inside the container.
-Passing a path as a trigger argument doesn't upload the file.
-
-All file paths in the plugin (configuration file, TLS certificates) follow the same resolution logic:
+All file paths in the plugin (configuration file, TLS certificates, schema files) follow the same resolution logic:
 
 - **Absolute paths** (e.g., `/etc/kafka/config.toml`) are used as-is
 - **Relative paths** (e.g., `config.toml`, `certs/ca.crt`) are resolved against the plugin directory, taken from `PLUGIN_DIR`, then `INFLUXDB3_PLUGIN_DIR`, then the parent of `VIRTUAL_ENV`
 
 If `PLUGIN_DIR` is set, the plugin uses it without checking the other directories.
 If `PLUGIN_DIR` isn't set and the file isn't found in `INFLUXDB3_PLUGIN_DIR` or the parent of `VIRTUAL_ENV`, the plugin returns an error.
+
+These paths refer to files on the server running InfluxDB, not the computer running the CLI.
+For a container deployment, make the files available inside the container.
+Passing a path as a trigger argument doesn't upload the file.
+In an InfluxDB 3 Enterprise cluster, make the files available on every process node.
 
 #### Example TOML configuration
 
@@ -368,14 +370,11 @@ The plugin automatically creates the target measurement table on first write. Fi
 Recommended for production use with complex mappings:
 
 ```bash
-# 1. Set PLUGIN_DIR environment variable
-export PLUGIN_DIR=~/.plugins
-
-# 2. Copy and edit configuration file
-cp kafka_config_example.toml $PLUGIN_DIR/my_kafka_config.toml
+# 1. Copy and edit the configuration file in the server's plugin directory (--plugin-dir)
+cp kafka_config_example.toml ~/.plugins/my_kafka_config.toml
 # Edit my_kafka_config.toml with your Kafka cluster and mapping settings
 
-# 3. Create the trigger
+# 2. Create the trigger
 influxdb3 create trigger \
   --database mydb \
   --plugin-filename gh:influxdata/kafka_subscriber/kafka_subscriber.py \
@@ -765,13 +764,12 @@ If you encounter `librdkafka` related errors:
 
 #### "Configuration file not found"
 
-- For relative paths, ensure `PLUGIN_DIR` environment variable is set
-- For absolute paths, verify the file exists at the specified location
+- For relative paths, verify the file exists in the server's plugin directory (`PLUGIN_DIR` if it's set in the server environment, otherwise the `--plugin-dir` directory)
+- For absolute paths, verify the file exists at the specified location on the server
 
 ```bash
-# For relative paths
-export PLUGIN_DIR=~/.plugins
-ls $PLUGIN_DIR/my_kafka_config.toml
+# For relative paths, check the plugin directory (here, --plugin-dir ~/.plugins)
+ls ~/.plugins/my_kafka_config.toml
 
 # Or use absolute path
 ls /etc/kafka/my_kafka_config.toml

@@ -449,6 +449,17 @@
                 "required_libraries": ["influxdata-plugin-utils>=0.4.0", "reverse_geocode", "shapely", "jsonpath-ng", "h3", "pygeohash", "s2sphere", "scipy"],
                 "last_update": "2026-09-03",
                 "trigger_types_supported": ["data_writes", "http"]
+            },
+            {
+                "name": "Scheduled SQL",
+                "path": "influxdata/scheduled_sql/scheduled_sql.py",
+                "description": "[BETA] Requires InfluxDB 3.8.2+. Runs a SQL query over consecutive time windows on a schedule or on request and writes the result rows to a table. Includes an HTTP endpoint for backfills and dry runs.",
+                "author": "InfluxData",
+                "docs_file_link": "https://github.com/influxdata/influxdb3_plugins/blob/main/influxdata/scheduled_sql/README.md",
+                "required_plugins": [],
+                "required_libraries": ["influxdata-plugin-utils>=0.6.0", "tzdata"],
+                "last_update": "2026-12-10",
+                "trigger_types_supported": ["scheduler", "http"]
             }
         ]
     }

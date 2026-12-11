@@ -5,13 +5,14 @@
 # and security configurations.
 #
 # To use one of these examples:
-# 1. Copy this file to your PLUGIN_DIR directory
+# 1. Copy this file to the server's plugin directory (--plugin-dir)
 # 2. Keep only the [kafka] and [mapping.*] sections you need
 # 3. Adjust the settings to match your Kafka cluster and message format
 #
 # File path resolution:
 # - Absolute paths (e.g., /etc/kafka/ca.crt) are used as-is
-# - Relative paths (e.g., certs/ca.crt) are resolved from PLUGIN_DIR
+# - Relative paths (e.g., certs/ca.crt) are resolved against the plugin directory:
+#   PLUGIN_DIR, then INFLUXDB3_PLUGIN_DIR, then the parent of VIRTUAL_ENV
 #
 # Binary formats: 'avro', 'jsonschema', and 'protobuf' (Confluent wire format)
 # are supported via Confluent Schema Registry (examples 11-13). 'protobuf' can

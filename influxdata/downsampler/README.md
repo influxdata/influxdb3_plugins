@@ -9,6 +9,7 @@ The Downsampler Plugin enables time-based data aggregation and downsampling in I
 ## Configuration
 
 When you create a trigger with the CLI, pass plugin settings as comma-separated `key=value` pairs to `--trigger-arguments`.
+The CLI splits the list at every comma, so a value can't contain one.
 For the HTTP API, use the `trigger_arguments` field.
 Some plugins support TOML configuration files, which can be specified using the plugin's `config_file_path` parameter.
 
@@ -31,7 +32,7 @@ This plugin includes a JSON metadata schema in its docstring that defines suppor
 | `excluded_fields`    | string  | none       | Dot-separated list of fields and tags to exclude from downsampling results                                                                                                                |
 | `tag_values`         | string  | none       | Tag filters. Format: `tag:value1@value2@value3` for multiple values                                                                                                                       |
 | `offset`             | string  | "0"        | Time offset to apply to the window                                                                                                                                                        |
-| `target_database`    | string  | "default"  | Database for storing downsampled data                                                                                                                                                     |
+| `target_database`    | string  | none       | Database for storing downsampled data. If not set, the plugin writes to the trigger's database.                                                                                           |
 | `max_retries`        | integer | 5          | Maximum number of retries for write operations                                                                                                                                            |
 | `enable_full_logging` | boolean | false      | When `true`, full exception messages are written to logs. When `false` (default), only the exception type is logged, to avoid leaking sensitive values. Enable temporarily for debugging. |
 
@@ -49,7 +50,7 @@ Send these parameters as JSON in the HTTP POST request body:
 | `specific_fields`     | array   | all fields   | List of fields to downsample                                                                                                                                                              |
 | `excluded_fields`     | array   | none         | List of fields and tags to exclude from downsampling results                                                                                                                              |
 | `tag_values`          | object  | none         | Tag filters as an object mapping tag names to lists of values                                                                                                                             |
-| `target_database`     | string  | "default"    | Database for storing downsampled data                                                                                                                                                     |
+| `target_database`     | string  | none         | Database for storing downsampled data. If not set, the plugin writes to the trigger's database.                                                                                           |
 | `max_retries`         | integer | 5            | Maximum number of retries for write operations                                                                                                                                            |
 | `backfill_start`      | string  | oldest point | ISO 8601 datetime with timezone for the start of the HTTP backfill window                                                                                                                 |
 | `backfill_end`        | string  | current time | ISO 8601 datetime with timezone for the end of the HTTP backfill window                                                                                                                   |
@@ -57,11 +58,11 @@ Send these parameters as JSON in the HTTP POST request body:
 
 ### TOML configuration
 
-| Parameter          | Type   | Default | Description                                                                      |
-|--------------------|--------|---------|----------------------------------------------------------------------------------|
-| `config_file_path` | string | none    | TOML config file path relative to `PLUGIN_DIR` (required for TOML configuration) |
+| Parameter          | Type   | Default | Description                                                                                           |
+|--------------------|--------|---------|-------------------------------------------------------------------------------------------------------|
+| `config_file_path` | string | none    | TOML config file path, absolute or relative to the plugin directory (required for TOML configuration) |
 
-*To use a TOML configuration file, set the `PLUGIN_DIR` environment variable and specify the `config_file_path` in the trigger arguments.* This is in addition to the `--plugin-dir` flag when starting InfluxDB 3.
+*To use a TOML configuration file, specify `config_file_path` in the trigger arguments.* The plugin resolves a relative path against `PLUGIN_DIR` if it's set in the server environment; otherwise it looks for the file in `INFLUXDB3_PLUGIN_DIR` and in the parent of `VIRTUAL_ENV`.
 
 #### Example TOML configuration
 
@@ -119,6 +120,7 @@ influxdb3 query --database mydb \
 
 If the output table doesn't exist or the query returns no rows, check the source fields and six-hour data window.
 An empty result alone doesn't tell you whether the trigger ran.
+To check whether the trigger ran, query its logs (see [Logging](#logging)).
 
 ### On-demand downsampling
 

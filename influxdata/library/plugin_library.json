@@ -11,7 +11,7 @@
                 "docs_file_link": "https://github.com/influxdata/influxdb3_plugins/blob/main/influxdata/downsampler/README.md",
                 "required_plugins": [],
                 "required_libraries": [],
-                "last_update": "2025-07-18",
+                "last_update": "2026-12-11",
                 "trigger_types_supported": ["scheduler", "http"]
             },
             {
@@ -80,7 +80,7 @@
                 "docs_file_link": "https://github.com/influxdata/influxdb3_plugins/blob/main/influxdata/basic_transformation/README.md",
                 "required_plugins": [],
                 "required_libraries": ["pint"],
-                "last_update": "2025-07-18",
+                "last_update": "2026-12-11",
                 "trigger_types_supported": ["scheduler", "data_writes"]
             },
             {
@@ -161,7 +161,7 @@
                 "docs_file_link": "https://github.com/influxdata/influxdb3_plugins/blob/main/influxdata/nws_weather/README.md",
                 "required_plugins": [],
                 "required_libraries": [],
-                "last_update": "2025-12-04",
+                "last_update": "2026-12-11",
                 "trigger_types_supported": ["scheduler"]
             },
             {

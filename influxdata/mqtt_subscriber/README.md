@@ -11,7 +11,7 @@ The MQTT Subscriber Plugin enables real-time ingestion of MQTT messages into Inf
 ## Configuration
 
 When you create a trigger with the CLI, pass plugin settings as comma-separated `key=value` pairs to `--trigger-arguments`.
-A value can't contain a comma.
+The CLI splits the list at every comma, so a value can't contain one.
 For the HTTP API, use the `trigger_arguments` field.
 This plugin supports TOML configuration files for complex mapping scenarios, which can be specified using the `config_file_path` parameter.
 

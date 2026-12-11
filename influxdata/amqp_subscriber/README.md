@@ -11,7 +11,7 @@ The AMQP Subscriber Plugin enables real-time ingestion of AMQP messages (RabbitM
 ## Configuration
 
 When you create a trigger with the CLI, pass plugin settings as comma-separated `key=value` pairs to `--trigger-arguments`.
-A value can't contain a comma.
+The CLI splits the list at every comma, so a value can't contain one.
 For the HTTP API, use the `trigger_arguments` field.
 This plugin supports TOML configuration files for complex mapping scenarios, which can be specified using the `config_file_path` parameter.
 
@@ -46,7 +46,8 @@ This plugin includes a JSON metadata schema in its docstring that defines suppor
 With the default `auth_mechanism=plain`, provide both `username` and `password`.
 Use dedicated broker credentials for this plugin.
 Trigger arguments, including `password`, are readable from the `system.processing_engine_trigger_arguments` table.
-To keep the password out of trigger arguments, set `username` and `password` in the `[amqp]` section of a TOML configuration file.
+To keep the password out of trigger arguments, use a TOML configuration file (`config_file_path`).
+The plugin then reads all settings from the file, so put `username` and `password` in its `[amqp]` section.
 
 **Authentication mechanisms:**
 - `plain` - Username/password authentication (SASL PLAIN). Both `username` and `password` are required; the plugin no longer falls back to the RabbitMQ default `guest`/`guest` credentials.
@@ -61,7 +62,8 @@ To keep the password out of trigger arguments, set `username` and `password` in 
 | `ssl_client_key`  | `[amqp.ssl]` `client_key`  | string | none    | Path to client private key for mutual TLS                        |
 
 For mutual TLS, provide `ssl_ca_cert`, `ssl_client_cert`, and `ssl_client_key`.
-The plugin enables SSL only when you provide `ssl_ca_cert`; without it, the plugin ignores `ssl_client_cert` and `ssl_client_key`.
+The plugin enables SSL only when you provide `ssl_ca_cert`.
+With `auth_mechanism=plain` and no `ssl_ca_cert`, the plugin ignores `ssl_client_cert` and `ssl_client_key`; `auth_mechanism=external` without `ssl_ca_cert` is refused.
 
 These paths refer to files on the server running InfluxDB, not the computer running the CLI.
 For a container deployment, make the files available inside the container.
@@ -477,7 +479,7 @@ ls /etc/amqp/my_amqp_config.toml
 #### "Both ssl_client_cert and ssl_client_key must be provided for mutual TLS"
 
 For mutual TLS, provide `ssl_ca_cert`, `ssl_client_cert`, and `ssl_client_key`.
-Without `ssl_ca_cert`, the plugin doesn't use TLS and ignores `ssl_client_cert` and `ssl_client_key`.
+With `auth_mechanism=plain` and no `ssl_ca_cert`, the plugin doesn't use TLS and ignores `ssl_client_cert` and `ssl_client_key`.
 
 #### "No fields were mapped from JSON data"
 

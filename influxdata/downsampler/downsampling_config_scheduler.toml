@@ -1,5 +1,5 @@
 # Downsampling Plugin Scheduler Configuration Template
-# Copy this file to your PLUGIN_DIR and reference it with `--trigger-arguments config_file_path=downsampling_config_scheduler.toml`
+# Copy this file to the server's plugin directory and reference it with `--trigger-arguments config_file_path=downsampling_config_scheduler.toml`
 
 ########## Required Parameters ##########
 # Name of the source measurement to downsample

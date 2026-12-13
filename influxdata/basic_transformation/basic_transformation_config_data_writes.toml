@@ -1,5 +1,5 @@
 # Basic Transformation Plugin Data Write Configuration Template
-# Copy this file to your PLUGIN_DIR and reference it with `--trigger-arguments config_file_path=basic_transformation_config_data_writes.toml`
+# Copy this file to the server's plugin directory and reference it with `--trigger-arguments config_file_path=basic_transformation_config_data_writes.toml`
 
 ########## Required Parameters ##########
 # InfluxDB measurement to query
@@ -13,7 +13,7 @@ target_measurement = "your_target_measurement"  # e.g., "transformed_temperature
 
 ########## Optional Parameters ##########
 # Optional InfluxDB database for writing transformed data
-# Specify the target database name; if omitted, the source database is used
+# Specify the target database name; if omitted, the plugin writes to a database named "default"
 #target_database = "your_target_database"  # e.g., "transformed_db", "processed_data"
 
 # Include only these fields and tags

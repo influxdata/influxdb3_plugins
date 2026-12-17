@@ -95,7 +95,7 @@
         {
             "name": "model",
             "example": "amazon/chronos-bolt-tiny",
-            "description": "HuggingFace model ID: Chronos-Bolt, Chronos-2 or original Chronos. Default: amazon/chronos-bolt-tiny.",
+            "description": "HuggingFace model ID: Chronos-Bolt, Chronos-2, Chronos-3 or original Chronos. Default: amazon/chronos-bolt-tiny.",
             "required": false
         },
         {
@@ -119,7 +119,7 @@
         {
             "name": "covariate_fields",
             "example": "humidity pressure",
-            "description": "Space-separated numeric fields of source_measurement, other than field, passed to a Chronos-2 model as past covariates. Requires a Chronos-2 model; not with query.",
+            "description": "Space-separated numeric fields of source_measurement, other than field, passed to a Chronos-2 or Chronos-3 model as past covariates. Requires a Chronos-2 or Chronos-3 model; not with query.",
             "required": false
         },
         {
@@ -132,6 +132,18 @@
             "name": "max_forecast_points",
             "example": "1024",
             "description": "Most forecast points per series, an integer >= 1; a longer horizon is refused. Default 1024.",
+            "required": false
+        },
+        {
+            "name": "notes_table",
+            "example": "forecast_notes",
+            "description": "Table of notes, plain-language statements about expected changes (level shifts, spikes, limits, trends, noise, cycles) that a Chronos-3 model takes into account. Read from notes_database. Unset: no notes, and the text model is not downloaded. Requires a Chronos-3 model.",
+            "required": false
+        },
+        {
+            "name": "notes_database",
+            "example": "shared_notes",
+            "description": "Database that holds notes_table, so one table can serve triggers of several databases. Requires source_database. Default: the database the data is read from.",
             "required": false
         },
         {
@@ -265,7 +277,7 @@
         {
             "name": "covariate_fields",
             "example": "humidity pressure",
-            "description": "Default space-separated numeric fields of source_measurement, other than field, passed to a Chronos-2 model as past covariates. Requires a Chronos-2 model; not with query.",
+            "description": "Default space-separated numeric fields of source_measurement, other than field, passed to a Chronos-2 or Chronos-3 model as past covariates. Requires a Chronos-2 or Chronos-3 model; not with query.",
             "required": false
         },
         {
@@ -284,6 +296,18 @@
             "name": "backtest_points",
             "example": "12",
             "description": "Default number of latest history points to hold out: they are forecast from the points before them, and each series gets the share inside each interval and the mean absolute error. An integer >= 1, at most max_forecast_points. Unset: no backtest.",
+            "required": false
+        },
+        {
+            "name": "notes_table",
+            "example": "forecast_notes",
+            "description": "Default table of notes, plain-language statements about expected changes (level shifts, spikes, limits, trends, noise, cycles) that a Chronos-3 model takes into account; a request may set it. Read from notes_database. Unset: no notes from a table, and the text model is not downloaded.",
+            "required": false
+        },
+        {
+            "name": "notes_database",
+            "example": "shared_notes",
+            "description": "Default database that holds notes_table, so one table can serve triggers of several databases. Requires source_database, here or in the request. Default: the database the data is read from.",
             "required": false
         },
         {
@@ -417,7 +441,7 @@
         {
             "name": "covariate_fields",
             "example": "['humidity', 'pressure']",
-            "description": "JSON array of numeric fields of source_measurement, other than field, passed to a Chronos-2 model as past covariates. Requires a Chronos-2 model; not with query.",
+            "description": "JSON array of numeric fields of source_measurement, other than field, passed to a Chronos-2 or Chronos-3 model as past covariates. Requires a Chronos-2 or Chronos-3 model; not with query.",
             "required": false
         },
         {
@@ -436,6 +460,24 @@
             "name": "backtest_points",
             "example": "12",
             "description": "Integer from 1 to max_forecast_points: hold out the latest N history points, forecast them from the points before them, and return each series' backtest (the share inside each interval and the mean absolute error). Unset: no backtest.",
+            "required": false
+        },
+        {
+            "name": "notes_table",
+            "example": "forecast_notes",
+            "description": "Table of notes, plain-language statements about expected changes (level shifts, spikes, limits, trends, noise, cycles) that a Chronos-3 model takes into account. Read from notes_database. Unset: no notes from a table, and the text model is not downloaded.",
+            "required": false
+        },
+        {
+            "name": "notes_database",
+            "example": "shared_notes",
+            "description": "Database that holds notes_table, so one table can serve triggers of several databases. Requires source_database, here or on the trigger. Default: the database the data is read from.",
+            "required": false
+        },
+        {
+            "name": "notes",
+            "example": "[{\\"time\\": \\"2027-01-15T02:00:00Z\\", \\"end_time\\": \\"2027-01-15T06:00:00Z\\", \\"kind\\": \\"shift\\", \\"direction\\": \\"down\\", \\"value\\": 0, \\"host\\": \\"web-1\\"}]",
+            "description": "JSON array of at most 100 note objects for this request, laid over the notes of notes_table: a note with the same key (source_database, source_measurement, field, kind, direction, data tags, time) replaces the table's, and active false cancels it. Columns: time (RFC 3339), source_database, source_measurement, field, kind (shift, anomaly, spike, limit, trend, target, noise, cycle), direction, value or change_pct, factor, end_time, until, every, ramp_up, ramp_down, shape, exact, active, comment; any other key is a tag the note applies to. A note that breaks a rule refuses the request. Requires a Chronos-3 model.",
             "required": false
         }
     ]
@@ -464,6 +506,8 @@ os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
 os.environ["TQDM_DISABLE"] = "1"
 
 import dataclasses
+import importlib.metadata
+import itertools
 import math
 import re
 import sys
@@ -471,11 +515,24 @@ import threading
 import time as _time
 import types
 import uuid
+from collections import namedtuple
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
-import torch
-from chronos import BaseChronosPipeline, Chronos2Pipeline
+import numpy as np
+import pandas as pd
+# Guarded so every run logs and returns why they failed and what to do (_packages_error); the names stay None then.
+try:
+    import torch
+    # First: on chronos-forecasting 2.x it fails with "No module named …", which Explorer reads as missing packages.
+    from chronos.chronos3.text import ForecastTexts, ItemTranslation, Statement
+    from chronos import BaseChronosPipeline, Chronos2Pipeline, Chronos3Pipeline
+except ImportError as exc:
+    PACKAGES_ERROR = exc
+    torch = ForecastTexts = ItemTranslation = Statement = None
+    BaseChronosPipeline = Chronos2Pipeline = Chronos3Pipeline = None
+else:
+    PACKAGES_ERROR = None
 from influxdata_plugin_utils.config import load_config
 from influxdata_plugin_utils.introspection import NUMERIC_TYPES, TAG_DATA_TYPE, get_schema
 from influxdata_plugin_utils.parsing import parse_bool, parse_int
@@ -556,7 +613,14 @@ CONTRACT_KEYS = (
     "forecast_id",
     "backtest_points",
 )
-PLUGIN_KEYS = ("covariate_fields", "history_end", "max_series", "max_forecast_points")
+PLUGIN_KEYS = (
+    "covariate_fields",
+    "history_end",
+    "max_series",
+    "max_forecast_points",
+    "notes_table",
+    "notes_database",
+)
 SETTING_NAMES = CONTRACT_KEYS + PLUGIN_KEYS
 # A scheduled run always writes and returns no response: no write_results, no backtest.
 SCHEDULED_NAMES = tuple(
@@ -688,6 +752,8 @@ SETTING_VALIDATORS = [
         "target_measurement",
         "target_database",
         "forecast_id",
+        "notes_table",
+        "notes_database",
         cast=_text,
     ),
     Validator("tag_filter", cast=_tag_filter),
@@ -727,6 +793,8 @@ HEADER_KEYS = KeySpec(
     rename={_header_name(name): name for name in SETTING_NAMES},
 )
 REQUEST_KEYS = KeySpec(allowlist=SETTING_NAMES, unknown="reject")
+# `notes` is a call parameter, not a setting: only the JSON body carries it.
+BODY_KEYS = KeySpec(allowlist=SETTING_NAMES + ("notes",), unknown="reject")
 
 
 def _refuse_unknown_headers(request_headers) -> None:
@@ -830,20 +898,30 @@ class ForecastRequest:
     covariate_fields: list
     max_series: int
     max_forecast_points: int
+    notes_table: str | None = None
+    notes_database: str | None = None
+    body_notes: tuple = ()
+
+    @property
+    def notes_enabled(self) -> bool:
+        """Whether the run takes notes: a notes table is set or the request carries notes."""
+        return bool(self.notes_table or self.body_notes)
 
 
-def _forecast_row_columns(levels: list) -> set:
-    """Tag and field names of a stored forecast row."""
+def _forecast_row_columns(levels: list, notes: bool) -> set:
+    """Tag and field names of a stored forecast row; notes adds the notes field."""
     names = {*FORECAST_ROW_TAGS, *FORECAST_ROW_FIELDS}
+    if notes:
+        names.add("notes")
     for level in levels:
         key = _level_key(level)
         names.update((f"lower_{key}", f"upper_{key}"))
     return names
 
 
-def _refuse_clashing_keys(keys: list, levels: list, kind: str) -> None:
+def _refuse_clashing_keys(keys: list, levels: list, kind: str, notes: bool) -> None:
     """Series keys are written as tags, so one named like a row column is refused."""
-    columns = _forecast_row_columns(levels)
+    columns = _forecast_row_columns(levels, notes)
     for key in keys:
         if key in columns:
             raise ForecastError(
@@ -868,7 +946,7 @@ def _check_horizon(req: ForecastRequest, points: int) -> None:
         )
 
 
-def _resolve(cfg: dict, scheduled: bool) -> ForecastRequest:
+def _resolve(cfg: dict, scheduled: bool, body_notes: tuple = ()) -> ForecastRequest:
     """Check the keys against each other and build the request."""
     query_mode = "query" in cfg
     if query_mode:
@@ -894,9 +972,15 @@ def _resolve(cfg: dict, scheduled: bool) -> ForecastRequest:
         raise ForecastError(
             "bad_request", f"covariate_fields must not include the field {cfg['field']!r}"
         )
+    if cfg.get("notes_database") and not cfg.get("source_database"):
+        raise ForecastError(
+            "bad_request",
+            "notes_database needs source_database: the plugin cannot tell its trigger's database",
+        )
+    notes_enabled = bool(cfg.get("notes_table") or body_notes)
     write_results = True if scheduled else cfg["write_results"]
     if write_results:
-        _refuse_clashing_keys(cfg["group_by"], cfg["levels"], "group_by tag")
+        _refuse_clashing_keys(cfg["group_by"], cfg["levels"], "group_by tag", notes_enabled)
 
     window_ns = cfg.get("window")
     point_limit = cfg.get("point_limit")
@@ -966,6 +1050,9 @@ def _resolve(cfg: dict, scheduled: bool) -> ForecastRequest:
         covariate_fields=cfg["covariate_fields"],
         max_series=cfg["max_series"],
         max_forecast_points=cfg["max_forecast_points"],
+        notes_table=cfg.get("notes_table"),
+        notes_database=cfg.get("notes_database"),
+        body_notes=tuple(body_notes),
     )
     # The horizon in points is known now unless the spacing comes from the data.
     if req.horizon_steps or req.sampling_ns:
@@ -987,6 +1074,1222 @@ def _resolve(cfg: dict, scheduled: bool) -> ForecastRequest:
 
 
 # ---------------------------------------------------------------------------
+# Notes
+# ---------------------------------------------------------------------------
+
+NOTE_COLUMNS = (
+    "time",
+    "source_database",
+    "source_measurement",
+    "field",
+    "kind",
+    "direction",
+    "end_time",
+    "value",
+    "change_pct",
+    "exact",
+    "factor",
+    "every",
+    "until",
+    "ramp_up",
+    "ramp_down",
+    "shape",
+    "active",
+    "comment",
+)
+NOTE_KINDS = ("shift", "anomaly", "spike", "limit", "trend", "target", "noise", "cycle")
+# Columns a kind accepts besides the ones every note has.
+_KIND_COLUMNS = {
+    "shift": ("end_time", "value", "change_pct", "exact", "ramp_up", "ramp_down", "shape", "every", "until"),
+    "anomaly": ("end_time",),
+    "spike": ("value", "change_pct", "ramp_down", "shape", "every", "until"),
+    "limit": ("value", "end_time", "every", "until"),
+    "trend": ("end_time", "value", "change_pct", "shape"),
+    "target": ("value",),
+    "noise": ("factor", "end_time"),
+    "cycle": ("end_time", "every"),
+}
+_COMMON_COLUMNS = ("time", "source_database", "source_measurement", "field", "kind", "direction", "active", "comment")
+_NOTE_SHAPES = {
+    "shift": ("steady", "curve"),
+    "trend": ("steady", "accelerating", "easing"),
+}
+_SPIKE_FADES = ("exponential", "linear")
+_SPIKE_SERIES_SHAPES = ("bell", "plateau", "tent")
+
+
+class NoteInvalid(ValueError):
+    """A note that breaks the rules of its kind; the message starts with the column."""
+
+
+class NoteSkipped(ValueError):
+    """A valid note that does not apply to the series or the window."""
+
+
+class NoteOutside(NoteSkipped):
+    """A valid note whose event lies wholly outside the history and the forecast."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Note:
+    """One validated note; times are nanoseconds, tags are sorted (name, value) pairs."""
+
+    kind: str
+    direction: str
+    time_ns: int | None  # None only for a limit with no time: in force since before the history
+    origin: str
+    source_database: str | None = None
+    source_measurement: str | None = None
+    field: str | None = None
+    tags: tuple[tuple[str, str], ...] = ()
+    end_ns: int | None = None
+    until_ns: int | None = None
+    every_ns: int | None = None
+    ramp_up_ns: int | None = None
+    ramp_down_ns: int | None = None
+    value: float | None = None
+    change_pct: float | None = None
+    factor: float | None = None
+    exact: bool = False
+    shape: str | None = None
+    active: bool = True
+
+    @property
+    def key(self) -> tuple:
+        """What identifies a note: a body note with the same key replaces or cancels a table note."""
+        return (
+            self.source_database,
+            self.source_measurement,
+            self.field,
+            self.kind,
+            self.direction,
+            self.tags,
+            self.time_ns,
+        )
+
+    def label(self) -> dict:
+        """The note as reported in a response."""
+        time = None if self.time_ns is None else _iso(self.time_ns)
+        return {"time": time, "kind": self.kind, "direction": self.direction}
+
+
+def _note_time(raw: dict, column: str, origin: str) -> int | None:
+    value = raw.get(column)
+    if value is None:
+        return None
+    if isinstance(value, int) and not isinstance(value, bool) and origin == "table":
+        return value
+    if not isinstance(value, str):
+        raise NoteInvalid(f"{column}: expected an RFC 3339 time string, got {value!r}")
+    try:
+        return _exact_time_ns(value)
+    except ValueError:
+        raise NoteInvalid(f"{column}: expected an RFC 3339 time, got {value!r}") from None
+
+
+def _exact_time_ns(text: str) -> int:
+    """An ISO 8601 time as nanoseconds since the epoch, exact to the digit (naive means UTC)."""
+    fraction = re.search(r"\.(\d+)", text)
+    if fraction and len(fraction.group(1)) > 9:
+        raise ValueError("more than 9 fractional digits")
+    whole = datetime.fromisoformat(re.sub(r"\.\d+", "", text, count=1).replace("Z", "+00:00"))
+    if whole.tzinfo is None:
+        whole = whole.replace(tzinfo=timezone.utc)
+    seconds = (whole - datetime(1970, 1, 1, tzinfo=timezone.utc)) // timedelta(seconds=1)
+    return seconds * 1_000_000_000 + (int(fraction.group(1).ljust(9, "0")) if fraction else 0)
+
+
+def _note_duration(raw: dict, column: str) -> int | None:
+    if raw.get(column) is None:
+        return None
+    try:
+        return _duration_ns(raw[column])
+    except ValueError as error:
+        raise NoteInvalid(f"{column}: {error}") from None
+
+
+def _note_number(raw: dict, column: str) -> float | None:
+    value = raw.get(column)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise NoteInvalid(f"{column}: expected a finite number, got {value!r}")
+    return value
+
+
+def _note_flag(raw: dict, column: str, default: bool) -> bool:
+    value = raw.get(column)
+    if value is None:
+        return default
+    if not isinstance(value, bool):
+        raise NoteInvalid(f"{column}: expected true or false, got {value!r}")
+    return value
+
+
+def _note_tag(raw: dict, column: str) -> str | None:
+    value = raw.get(column)
+    if value is None or value == "":
+        return None
+    try:
+        return _tag_value(value)
+    except ValueError as error:
+        raise NoteInvalid(f"{column}: {error}") from None
+
+
+def _note_choice(raw: dict, column: str, choices: tuple[str, ...], *, required: bool = False) -> str | None:
+    value = raw.get(column)
+    if value is None:
+        if required:
+            raise NoteInvalid(f"{column}: required")
+        return None
+    if value not in choices:
+        raise NoteInvalid(f"{column}: expected one of {', '.join(choices)}, got {value!r}")
+    return value
+
+
+def _parse_note(raw: dict, origin: str) -> Note:
+    """Validate one note row or body object.
+
+    Args:
+        raw: Columns by name; keys that are not note columns are data tags. None means absent.
+        origin: "table" (times may be integer nanoseconds) or "body".
+
+    Raises:
+        NoteInvalid: The note breaks a rule; the message starts with the offending column.
+    """
+    raw = {name: value for name, value in raw.items() if value is not None}
+    kind = _note_choice(raw, "kind", NOTE_KINDS, required=True)
+    direction = _note_choice(raw, "direction", ("up", "down"), required=True)
+    time_ns = _note_time(raw, "time", origin)
+    if time_ns is None and kind != "limit":
+        raise NoteInvalid("time: required")
+    tags = []
+    for name in sorted(set(raw) - set(NOTE_COLUMNS)):
+        tag = _note_tag(raw, name)
+        if tag is not None:
+            tags.append((name, tag))
+    identity = {
+        "kind": kind,
+        "direction": direction,
+        "time_ns": time_ns,
+        "origin": origin,
+        "source_database": _note_tag(raw, "source_database"),
+        "source_measurement": _note_tag(raw, "source_measurement"),
+        "field": _note_tag(raw, "field"),
+        "tags": tuple(tags),
+    }
+    if not _note_flag(raw, "active", True):
+        return Note(**identity, active=False)
+
+    for column in sorted(set(raw) & set(NOTE_COLUMNS) - set(_COMMON_COLUMNS) - set(_KIND_COLUMNS[kind])):
+        raise NoteInvalid(f"{column}: does not apply to kind {kind}")
+
+    end_ns = _note_time(raw, "end_time", origin)
+    until_ns = _note_time(raw, "until", origin)
+    every_ns = _note_duration(raw, "every")
+    ramp_up_ns = _note_duration(raw, "ramp_up")
+    ramp_down_ns = _note_duration(raw, "ramp_down")
+    value = _note_number(raw, "value")
+    change_pct = _note_number(raw, "change_pct")
+    factor = _note_number(raw, "factor")
+    exact = _note_flag(raw, "exact", False)
+    shape = raw.get("shape")
+
+    if kind in ("shift", "spike", "trend") and (value is None) == (change_pct is None):
+        raise NoteInvalid("value or change_pct: exactly one is required")
+    if kind in ("limit", "target") and value is None:
+        raise NoteInvalid("value: required")
+    if change_pct is not None and change_pct <= 0:
+        raise NoteInvalid(f"change_pct: must be above 0, got {change_pct!r}")
+    if exact and value is None:
+        raise NoteInvalid("exact: needs value")
+    if kind == "noise":
+        if factor is None:
+            raise NoteInvalid("factor: required")
+        if factor <= 1:
+            raise NoteInvalid(f"factor: must be above 1, got {factor!r}")
+
+    if kind in ("anomaly", "trend") and end_ns is None:
+        raise NoteInvalid("end_time: required")
+    if time_ns is not None and end_ns is not None and end_ns <= time_ns:
+        raise NoteInvalid("end_time: must be later than time")
+    if time_ns is not None and until_ns is not None and until_ns <= time_ns:
+        raise NoteInvalid("until: must be later than time")
+    if until_ns is not None and every_ns is None:
+        raise NoteInvalid("until: needs every")
+    if kind == "cycle" and every_ns is None:
+        raise NoteInvalid("every: required")
+    if every_ns is not None:
+        # The first event of a recurrence fixes its phase.
+        if time_ns is None:
+            raise NoteInvalid("time: required with every")
+        if kind in ("shift", "limit") and end_ns is None:
+            raise NoteInvalid("end_time: required with every")
+        if kind == "cycle":
+            if end_ns is not None and 2 * (end_ns - time_ns) >= every_ns:
+                raise NoteInvalid("end_time: must last less than half of every")
+        elif end_ns is not None and time_ns is not None and every_ns <= end_ns - time_ns:
+            raise NoteInvalid("every: must be longer than the event")
+
+    if shape is not None:
+        if kind == "spike":
+            shapes = _SPIKE_SERIES_SHAPES if every_ns is not None else _SPIKE_FADES
+        else:
+            shapes = _NOTE_SHAPES.get(kind, ())
+        if shape not in shapes:
+            raise NoteInvalid(f"shape: expected one of {', '.join(shapes)}, got {shape!r}")
+        # On a shift, shape only describes the ramps, so it means nothing without one.
+        if kind == "shift" and ramp_up_ns is None and ramp_down_ns is None:
+            raise NoteInvalid("shape: needs ramp_up or ramp_down")
+    if kind == "shift" and ramp_down_ns is not None and end_ns is None:
+        raise NoteInvalid("ramp_down: a shift without end_time has no return")
+    if kind == "spike" and ramp_down_ns is not None and every_ns is not None:
+        raise NoteInvalid("ramp_down: a spike with every states no fade")
+
+    return Note(
+        **identity,
+        end_ns=end_ns,
+        until_ns=until_ns,
+        every_ns=every_ns,
+        ramp_up_ns=ramp_up_ns,
+        ramp_down_ns=ramp_down_ns,
+        value=value,
+        change_pct=change_pct,
+        factor=factor,
+        exact=exact,
+        shape=shape,
+    )
+
+
+# Rows read from a notes table: the newest this many, the rest dropped with a warning.
+MAX_TABLE_NOTES = 10_000
+# Invalid table notes a run reports one by one; the rest are counted in one line.
+MAX_INVALID_NOTE_LINES = 20
+
+TableNotes = namedtuple("TableNotes", "notes invalid warnings")
+
+
+def _table_note_label(raw: dict) -> dict:
+    time = raw.get("time")
+    if isinstance(time, int) and not isinstance(time, bool):
+        time = _iso(time)
+    return {"time": time, "kind": raw.get("kind"), "direction": raw.get("direction")}
+
+
+def _capped_invalid(lines: list[str], table: str) -> list[str]:
+    """The first MAX_INVALID_NOTE_LINES lines about invalid notes, then one line counting the rest."""
+    if len(lines) <= MAX_INVALID_NOTE_LINES:
+        return lines
+    rest = len(lines) - MAX_INVALID_NOTE_LINES
+    return lines[:MAX_INVALID_NOTE_LINES] + [f"and {rest} more invalid notes in {table!r}"]
+
+
+def _read_table_notes(influxdb3_local, req: ForecastRequest, span_end_ns: int) -> TableNotes:
+    """Read the active notes of the notes table that start no later than span_end_ns.
+
+    A table or row that cannot be used is reported, never raised: the run goes on without it.
+
+    Args:
+        influxdb3_local: The runtime client.
+        req: The request; names the notes table and its database.
+        span_end_ns: End of the forecast window, in nanoseconds.
+
+    Returns:
+        The notes, the rows that broke a rule (row label, reason) and run-level warnings.
+    """
+    notes: list[Note] = []
+    invalid: list[tuple[dict, str]] = []
+    warnings: list[str] = []
+    table = req.notes_table
+    if not table:
+        return TableNotes(notes, invalid, warnings)
+    database = req.notes_database or req.source_database
+    where = f"database {database!r}" if database else "the trigger's database"
+    try:
+        schema = get_schema(influxdb3_local, table, database=database, exclude_time=False, use_cache=False)
+    except ValueError:
+        warnings.append(
+            f"notes table {table!r} not found in {database or "the trigger's database"}; "
+            "forecasting without notes"
+        )
+        return TableNotes(notes, invalid, warnings)
+    except Exception as exc:
+        warnings.append(f"cannot read notes table {table!r} in {where}: {type(exc).__name__}")
+        return TableNotes(notes, invalid, warnings)
+    sql = f"SELECT * FROM {_quote_ident(table)} WHERE time <= $span_end ORDER BY time DESC LIMIT {MAX_TABLE_NOTES + 1}"
+    try:
+        rows = _run_query(influxdb3_local, sql, {"span_end": _iso(span_end_ns)}, database)
+    except Exception as exc:
+        warnings.append(f"cannot read notes table {table!r} in {where}: {type(exc).__name__}")
+        return TableNotes(notes, invalid, warnings)
+    if len(rows) > MAX_TABLE_NOTES:
+        rows = rows[:MAX_TABLE_NOTES]
+        warnings.append(f"notes table {table!r} has more than {MAX_TABLE_NOTES} notes; only the newest are read")
+    data_tags = {name for name, data_type in schema.items() if data_type == TAG_DATA_TYPE} - set(NOTE_COLUMNS)
+    readable = set(NOTE_COLUMNS) | data_tags
+    for row in rows:
+        raw = {name: value for name, value in row.items() if value is not None and name in readable}
+        if raw.get("active") is False:
+            continue
+        try:
+            notes.append(_parse_note(raw, "table"))
+        except NoteInvalid as exc:
+            invalid.append((_table_note_label(raw), str(exc)))
+    return TableNotes(notes, invalid, warnings)
+
+
+def _needs_database(note: Note, req: ForecastRequest) -> bool:
+    """Whether the note names a database the request cannot compare it with."""
+    return note.source_database is not None and not req.source_database
+
+
+def _matches(note: Note, series: "Series", source: str | None, req: ForecastRequest) -> bool:
+    """Whether the note applies to the series.
+
+    Args:
+        note: The note.
+        series: The series; its tags are compared with the note's data tags.
+        source: The series' table; in query mode the query's only table, or None.
+        req: The request; its source_database is the series' database when set.
+    """
+    if note.source_database is not None and note.source_database != req.source_database:
+        return False
+    if note.source_measurement is not None and note.source_measurement != source:
+        return False
+    if note.field is not None and note.field != series.field:
+        return False
+    return all(name in series.tags and series.tags[name] == value for name, value in note.tags)
+
+
+def _overlay(table: list[Note], body: list[Note]) -> list[Note]:
+    """Lay body notes over table notes: same key replaces, a cancelling body note removes."""
+    replaced = {note.key for note in body}
+    return [note for note in table if note.key not in replaced] + [note for note in body if note.active]
+
+
+# Ramps a sentence states, in steps (system.md TEMPLATES): shorter ones are left out, longer ones refused.
+MIN_RAMP_STEPS = 2
+MAX_SHIFT_RAMP_STEPS = 512
+MAX_SPIKE_FADE_STEPS = 16
+# A value or an anomaly within this share of the history's range of its level tells the model nothing.
+NEAR_RECENT_SHARE = 0.02
+NOT_RECURRING = ", and is not expected to recur"
+_SHIFT_RISE = {"steady": "moving to the new level steadily", "curve": "easing into the new level"}
+_SHIFT_RETURN = {"steady": "coming back steadily", "curve": "coming back gradually"}
+_SPIKE_FADE = {"exponential": "decaying exponentially", "linear": "decaying linearly"}
+_TREND_RATE = {
+    "steady": "at a steady rate",
+    "accelerating": "at an accelerating rate",
+    "easing": "with the rate easing off over time",
+}
+_SPIKE_TRAIN_SHAPES = {"bell": "bell-shaped", "plateau": "plateau-like", "tent": "tent-shaped"}
+# A limit beyond the history's extreme is stated as a share of its range, up to this one.
+MAX_LIMIT_SHARE = 0.5
+# Cycles one series' sentence states (system.md SEASONALITY): the shortest periods, at most this many.
+MAX_CYCLES = 3
+MIN_CYCLE_STEPS = 2
+# A cycle the history repeats more often than this the model sees by itself.
+MAX_CYCLE_REPEATS = 10
+# A history whose standard deviation is below this is flat and shows no cycle.
+FLAT_STD = 0.001
+# Clauses placing a cycle's peak (up) or trough (down): a point and a span in the forecast window
+# (a span also when in force at step 0), then the last point and span before it.
+_CYCLE_WORDS = {
+    "up": ("peaking", "highest", "last peaking", "last at its high"),
+    "down": ("lowest", "lowest", "last at its low", "last at its low"),
+}
+
+
+@dataclasses.dataclass
+class SeriesContext:
+    """A series as its notes are measured: the history the model reads and the forecast grid."""
+
+    values: np.ndarray  # history the model reads, NaN = gap
+    t0_ns: int  # time of the first forecast step
+    step_ns: int
+    horizon: int
+    frame: dict  # recent, range, last, min, max, std of the observed history
+
+
+def _series_context(values: list, times: list, step_ns: int, horizon: int) -> SeriesContext:
+    """Measure the history a model reads, as the library's context_frame does, plus std.
+
+    Args:
+        values: History the model reads, oldest first, with at least one observed value; NaN is a gap.
+        times: Their times in nanoseconds.
+        step_ns: Grid step.
+        horizon: Forecast steps of the call.
+    """
+    history = np.asarray(values, dtype=np.float64)
+    observed = history[np.isfinite(history)]
+    frame = {
+        "recent": float(np.median(observed[-max(8, observed.size // 8) :])),
+        "range": float(observed.max() - observed.min()),
+        "last": float(observed[-1]),
+        "min": float(observed.min()),
+        "max": float(observed.max()),
+        "std": float(observed.std()),
+    }
+    return SeriesContext(history, times[-1] + step_ns, step_ns, horizon, frame)
+
+
+def _figure(x: float) -> str:
+    """A number as a sentence writes it: 6 significant digits, positional, never an exponent."""
+    return np.format_float_positional(x, precision=6, unique=False, fractional=False, trim="-")
+
+
+def _steps(count: int) -> str:
+    return f"{count} step" if count == 1 else f"{count} steps"
+
+
+def _position(step: int) -> str:
+    """A step as a sentence places it, counted from the forecast start."""
+    if step >= 0:
+        return f"{_steps(step)} into the forecast window"
+    return f"{_steps(-step)} before the forecast window"
+
+
+def _note_steps(note: Note, ctx: SeriesContext) -> tuple[int, int | None]:
+    """The first step of a note and the step it ends at, counted from the forecast start.
+
+    The start snaps to the grid step at or before its time; a note without a time starts
+    at the beginning of the history. The end snaps to the step at or after end_time, at least
+    one step after the start; None without end_time.
+    """
+    if note.time_ns is None:
+        first = -len(ctx.values)
+    else:
+        first = (note.time_ns - ctx.t0_ns) // ctx.step_ns
+    if note.end_ns is None:
+        return first, None
+    return first, max(-((ctx.t0_ns - note.end_ns) // ctx.step_ns), first + 1)
+
+
+def _ramp_steps(ramp_ns: int | None, column: str, ctx: SeriesContext, most: int) -> int | None:
+    """A ramp in grid steps; None when it is too short for a sentence to state.
+
+    Raises:
+        NoteSkipped: The ramp is longer than `most` steps.
+    """
+    if ramp_ns is None:
+        return None
+    steps = round(ramp_ns / ctx.step_ns)
+    if steps > most:
+        raise NoteSkipped(f"{column}: {steps} steps, more than the {most} a sentence can state")
+    return steps if steps >= MIN_RAMP_STEPS else None
+
+
+def _last_step(note: Note, ctx: SeriesContext, first: int, end: int | None) -> int:
+    """The last step a one-off note acts on, before clipping to the history and the horizon."""
+    if note.kind == "spike":
+        return first + (_ramp_steps(note.ramp_down_ns, "ramp_down", ctx, MAX_SPIKE_FADE_STEPS) or 1) - 1
+    if note.kind == "target":
+        return first
+    return ctx.horizon - 1 if end is None else end - 1
+
+
+def _value_level(ctx: SeriesContext, first: int) -> float:
+    """The level a note's value is measured against.
+
+    The recent level for an event that starts in the forecast; for one that began in the
+    history, the level before it, by the same rule (the history after its start holds the event).
+
+    Raises:
+        NoteSkipped: The event began before the observed history.
+    """
+    if first >= 0:
+        return ctx.frame["recent"]
+    before = ctx.values[: max(len(ctx.values) + first, 0)]
+    before = before[np.isfinite(before)]
+    if not before.size:
+        raise NoteSkipped("value: the event started before the observed history, so there is no level before it")
+    return float(np.median(before[-max(8, before.size // 8) :]))
+
+
+def _check_note_size(note: Note, ctx: SeriesContext, first: int) -> None:
+    """Refuse a size the series contradicts or cannot carry.
+
+    Raises:
+        NoteInvalid: The value is on the other side of its level than direction says.
+        NoteSkipped: A percent of a recent level of 0, a value about its level, or no level to
+            measure the value against.
+    """
+    if note.change_pct is not None and ctx.frame["recent"] == 0:
+        raise NoteSkipped("change_pct: the series' recent level is 0")
+    if note.value is None:
+        return
+    level = _value_level(ctx, first)
+    level_name = "the recent level" if first >= 0 else "the level before the event"
+    if not note.exact and abs(note.value - level) <= NEAR_RECENT_SHARE * ctx.frame["range"]:
+        raise NoteSkipped(f"value: {_figure(note.value)} is about {level_name} {_figure(level)}")
+    up = note.direction == "up"
+    if note.value < level if up else note.value > level:
+        side = "below" if up else "above"
+        raise NoteInvalid(
+            f"direction: {note.direction}, but value {_figure(note.value)} is {side} "
+            f"{level_name} {_figure(level)}"
+        )
+
+
+def _change_hint(frame: dict, size: float, up: bool) -> float:
+    """The value a change of `size` from the last value reaches."""
+    return frame["last"] + (size if up else -size)
+
+
+def _pct_hint(note: Note, frame: dict) -> float:
+    """The value the written percent of the recent level reaches from the last value."""
+    size = float(_figure(note.change_pct)) / 100 * abs(frame["recent"])
+    return _change_hint(frame, size, note.direction == "up")
+
+
+def _shift_sentence(note: Note, ctx: SeriesContext, first: int, end: int | None, last: int) -> tuple:
+    up, shape = note.direction == "up", note.shape or "steady"
+    rise = _ramp_steps(note.ramp_up_ns, "ramp_up", ctx, MAX_SHIFT_RAMP_STEPS)
+    rise_text = f", {_SHIFT_RISE[shape]} over {rise} steps" if rise else ""
+    if note.change_pct is not None:
+        quantity = f"with a height about {_figure(note.change_pct)}% of its recent level"
+        hint = _pct_hint(note, ctx.frame)
+    elif note.exact:
+        quantity, hint = f"with values at exactly {_figure(note.value)} while it lasts", float(_figure(note.value))
+    elif end is None:
+        quantity, hint = f"taking the series to around {_figure(note.value)}", float(_figure(note.value))
+    else:
+        size = _figure(abs(note.value - _value_level(ctx, first)))
+        quantity, hint = f"with a height about {size}", _change_hint(ctx.frame, float(size), up)
+    sign = "positive" if up else "negative"
+    if end is None:
+        sentence = (
+            f"a lasting {sign} level shift, occurring at {_position(first)}{rise_text}, "
+            f"settling at a new baseline going forward, {quantity}."
+        )
+        return sentence, (hint,)
+    back = _ramp_steps(note.ramp_down_ns, "ramp_down", ctx, MAX_SHIFT_RAMP_STEPS)
+    back_text = f", {_SHIFT_RETURN[shape]} over {back} steps" if back else ""
+    past = NOT_RECURRING if last < 0 else ""
+    sentence = (
+        f"a temporary {sign} level shift, occurring at {_position(first)}{rise_text}, "
+        f"returning to the previous baseline {_position(end)}{back_text}, {quantity}{past}."
+    )
+    return sentence, (hint,)
+
+
+def _anomaly_sentence(note: Note, ctx: SeriesContext, first: int, end: int, last: int) -> tuple:
+    history = len(ctx.values)
+    window = ctx.values[history + first : history + end]
+    rest = np.concatenate([ctx.values[: history + first], ctx.values[history + end :]])
+    window, rest = window[np.isfinite(window)], rest[np.isfinite(rest)]
+    if not window.size or not rest.size:
+        raise NoteSkipped("anomaly: no data inside or outside its window")
+    shift = float(np.median(window) - np.median(rest))
+    up = note.direction == "up"
+    if abs(shift) <= NEAR_RECENT_SHARE * ctx.frame["range"]:
+        raise NoteSkipped("anomaly: the data in the window sit about the level of the rest of the history")
+    if shift < 0 if up else shift > 0:
+        raise NoteInvalid(
+            f"direction: {note.direction}, but the data in the window are not "
+            f"{'higher' if up else 'lower'} than the rest of the history"
+        )
+    recent = abs(ctx.frame["recent"])
+    size = f"{_figure(abs(shift) / recent * 100)}% of its recent level" if recent else _figure(abs(shift))
+    sentence = (
+        f"a temporary {'positive' if up else 'negative'} level shift, occurring at {_position(first)}, "
+        f"returning to the previous baseline {_position(end)}, with a height about {size}{NOT_RECURRING}."
+    )
+    return sentence, ()
+
+
+def _spike_sentence(note: Note, ctx: SeriesContext, first: int, end: int | None, last: int) -> tuple:
+    up, fade = note.direction == "up", last - first + 1
+    fade_text = f"{_SPIKE_FADE[note.shape or 'exponential']} over {fade} steps" if fade > 1 else "a one-step impulse"
+    if note.change_pct is not None:
+        quantity = f"with a peak height around {_figure(note.change_pct)}% of its recent level"
+        hint = _pct_hint(note, ctx.frame)
+    else:
+        quantity, hint = f"with its extreme at about {_figure(note.value)}", float(_figure(note.value))
+    past = NOT_RECURRING if last < 0 else ""
+    sentence = (
+        f"a one-off {'positive' if up else 'negative'} shock, at {_position(first)}, {fade_text}, {quantity}{past}."
+    )
+    return sentence, (hint,)
+
+
+def _trend_sentence(note: Note, ctx: SeriesContext, first: int, end: int, last: int) -> tuple:
+    up = note.direction == "up"
+    if note.change_pct is not None:
+        extent = (
+            f"ending about {_figure(note.change_pct)}% of its recent level {'above' if up else 'below'} "
+            f"its start after {_steps(end - first)}"
+        )
+        hint = _pct_hint(note, ctx.frame)
+    else:
+        extent, hint = f"arriving at about {_figure(note.value)} by its end", float(_figure(note.value))
+    if end > 0:
+        ending = f", ending around {_position(end)}"
+    else:
+        ending = f", and over by {_steps(-end)} before the forecast window"
+    start = f"{'starting' if first >= 0 else 'beginning'} {_position(first)}"
+    sentence = (
+        f"a {'rising' if up else 'falling'} drift in the mean, {start}, "
+        f"{_TREND_RATE[note.shape or 'steady']}, {extent}{ending}."
+    )
+    return sentence, (hint,)
+
+
+def _target_sentence(note: Note, ctx: SeriesContext, first: int, end: int | None, last: int) -> tuple:
+    # The library reads no value hint from "sit about V".
+    return f"the series is expected to sit about {_figure(note.value)}, reaching it around {_position(first)}.", ()
+
+
+def _noise_sentence(note: Note, ctx: SeriesContext, first: int, end: int | None, last: int) -> tuple:
+    up = note.direction == "up"
+    tone = "noisier" if up else "calmer"
+    volatility = f"with volatility roughly {_figure(note.factor if up else 1 / note.factor)}x the baseline"
+    if end is None:
+        return f"volatility steps to a {tone} level and holds, starting {_position(first)}, {volatility}.", ()
+    past = NOT_RECURRING if last < 0 else ""
+    sentence = (
+        f"the series enters a {tone} stretch, starting {_position(first)}, {volatility}, "
+        f"returning to baseline volatility {_position(end)}{past}."
+    )
+    return sentence, ()
+
+
+# Statement type and sentence builder of each one-off kind; a builder returns (sentence, value hints).
+_ONE_OFF_NOTES = {
+    "shift": ("level_shift", _shift_sentence),
+    "anomaly": ("level_shift", _anomaly_sentence),
+    "spike": ("jump", _spike_sentence),
+    "trend": ("mean_trend", _trend_sentence),
+    "target": ("waypoint", _target_sentence),
+    "noise": ("volatility_regime", _noise_sentence),
+}
+
+
+def _limit_statement(note: Note, ctx: SeriesContext) -> Statement:
+    """A ceiling (up) or floor (down) without every: for a stretch, or from a step to the end.
+
+    Raises:
+        NoteOutside: The limit ended before the history or starts after the forecast.
+        NoteSkipped: The limit ended before the forecast; an open-ended ceiling below the history
+            or floor above it; a whole-window limit beyond the history no sentence can state.
+    """
+    history, horizon = len(ctx.values), ctx.horizon
+    first, end = _note_steps(note, ctx)
+    if first >= horizon or (end is not None and end <= -history):
+        raise NoteOutside("outside the history and the forecast")
+    if end is not None and end <= 0:
+        raise NoteSkipped("end_time: the limit ended before the forecast window")
+    if end is None and first <= 0:
+        return _whole_window_limit(note, ctx)
+    up, level = note.direction == "up", _figure(note.value)
+    bound = {"ceiling" if up else "floor": float(level)}
+    if end is None:
+        _refuse_limit_past_history(note, ctx)
+        holds = "a ceiling caps the values" if up else "a floor props the values up"
+        sentence = (
+            f"{holds}, starting {_position(first)}, holding through the end of the forecast window, "
+            f"at a level about {level}."
+        )
+        return Statement(
+            sentence=sentence, type="censor", episodes=((first, horizon - 1),), value_hints=(float(level),), **bound
+        )
+    holds = "a temporary ceiling caps the values" if up else "a temporary floor props the values up"
+    sentence = f"{holds}, starting {_position(first)}, lifting {_position(end)}, at a level about {level}."
+    return Statement(
+        sentence=sentence,
+        type="censor",
+        episodes=((max(first, -history), min(end - 1, horizon - 1)),),
+        value_hints=(float(level),) if first >= 0 else (),
+        **bound,
+    )
+
+
+def _refuse_limit_past_history(note: Note, ctx: SeriesContext) -> None:
+    """Refuse a ceiling below the whole history or a floor above it: it states a move, not a bound.
+
+    Raises:
+        NoteSkipped: The limit lies past the history on the side it bounds.
+    """
+    level = _figure(note.value)
+    if note.direction == "up" and note.value < ctx.frame["min"]:
+        raise NoteSkipped(
+            f"value: a ceiling at {level} is below the lowest value of the history, {_figure(ctx.frame['min'])}; "
+            f"write a shift to {level} instead"
+        )
+    if note.direction == "down" and note.value > ctx.frame["max"]:
+        raise NoteSkipped(
+            f"value: a floor at {level} is above the highest value of the history, {_figure(ctx.frame['max'])}; "
+            f"write a shift to {level} instead"
+        )
+
+
+def _whole_window_limit(note: Note, ctx: SeriesContext) -> Statement:
+    """A limit in force over the whole forecast: at its level inside the history's range, or as a share beyond it.
+
+    Raises:
+        NoteSkipped: A ceiling below the history or a floor above it; one beyond it on a flat
+            history or by more than MAX_LIMIT_SHARE of its range.
+    """
+    up, level = note.direction == "up", _figure(note.value)
+    low, high, spread = ctx.frame["min"], ctx.frame["max"], ctx.frame["range"]
+    side = "ceiling" if up else "floor"
+    if low <= note.value <= high:
+        holds = "a hard ceiling caps" if up else "a hard floor holds"
+        sentence = f"{holds} future values inside the observed range, at a level about {level}."
+        return Statement(sentence=sentence, type="censor", value_hints=(float(level),), **{side: float(level)})
+    _refuse_limit_past_history(note, ctx)
+    if spread == 0:
+        raise NoteSkipped("value: the history has a range of 0, so a limit beyond it has no measure")
+    share = (note.value - high) / spread if up else (low - note.value) / spread
+    if share > MAX_LIMIT_SHARE:
+        raise NoteSkipped(
+            f"value: {level} lies {_figure(share)} of the history's range beyond its "
+            f"{'maximum' if up else 'minimum'}; a sentence states at most {MAX_LIMIT_SHARE}"
+        )
+    written = _figure(share)
+    if up:
+        sentence = (
+            "the series is capped above the highest value seen so far, "
+            f"by up to {written} of the context range above it."
+        )
+        return Statement(sentence=sentence, type="censor", ceiling=high + float(written) * spread)
+    sentence = (
+        "the series is floored below the lowest value seen so far, "
+        f"by up to {written} of the context range below it."
+    )
+    return Statement(sentence=sentence, type="censor", floor=low - float(written) * spread)
+
+
+def _schedule_windows(
+    first: int, duration: int, period: int, stop: int | None, ctx: SeriesContext, already_running: bool
+) -> tuple[tuple[int, int], ...]:
+    """The windows of a recurrence, as the library's Schedule.windows(-L, H) reads them from its sentence.
+
+    Args:
+        first: Start step of the first event.
+        duration: Steps each window lasts.
+        period: Steps between window starts.
+        stop: Start of the first window that no longer happens; None: no end.
+        ctx: The series.
+        already_running: The recurrence ran before the forecast, so its windows reach back to the
+            start of the history; otherwise none comes before `first`.
+
+    Returns:
+        (first, last) steps of every window that starts in the history or the forecast.
+    """
+    history = len(ctx.values)
+    start = first - (first + history) // period * period if already_running else first
+    end = ctx.horizon if stop is None else min(ctx.horizon, stop)
+    return tuple((s, s + duration - 1) for s in range(start, end, period))
+
+
+def _spike_train_sentence(note: Note, ctx: SeriesContext, first: int, upcoming: int, period: int, stop: str) -> tuple:
+    up = note.direction == "up"
+    start = f"the first from {_position(first)}" if first >= 0 else f"with a spike {_position(upcoming)}"
+    if note.change_pct is not None:
+        quantity = f"reaching roughly {_figure(note.change_pct)}% of its recent level in height"
+        hint = _pct_hint(note, ctx.frame)
+    else:
+        size = _figure(abs(note.value - _value_level(ctx, first)))
+        quantity, hint = f"reaching roughly {size} in height", _change_hint(ctx.frame, float(size), up)
+    sentence = (
+        f"a regular {'positive' if up else 'negative'} series of spikes, {_SPIKE_TRAIN_SHAPES[note.shape or 'bell']}, "
+        f"{start}, {quantity}, with a spike every {_steps(period)}{stop}."
+    )
+    return sentence, hint
+
+
+def _recurrence_sentence(
+    note: Note, ctx: SeriesContext, first: int, duration: int, start: str, period: int, stop: str
+) -> tuple:
+    up = note.direction == "up"
+    if note.kind == "limit":
+        head = f"a recurring {'upper' if up else 'lower'} limit"
+        quantity, hint = f"at a level about {_figure(note.value)}", float(_figure(note.value))
+    else:
+        head = f"a recurring {'upward' if up else 'downward'} level shift"
+        if note.change_pct is not None:
+            quantity = f"with a height about {_figure(note.change_pct)}% of its recent level"
+            hint = _pct_hint(note, ctx.frame)
+        elif note.exact:
+            quantity, hint = f"with the series at exactly {_figure(note.value)} each time", float(_figure(note.value))
+        else:
+            size = _figure(abs(note.value - _value_level(ctx, first)))
+            quantity, hint = f"with a height about {size}", _change_hint(ctx.frame, float(size), up)
+    sentence = f"{head}, for {_steps(duration)} every {_steps(period)}, {start}, {quantity}{stop}."
+    return sentence, hint
+
+
+def _recurring_statement(note: Note, ctx: SeriesContext) -> Statement:
+    """A shift, limit or spike with every: windows every `every`, none from `until` on.
+
+    Raises:
+        NoteInvalid: A value on the other side of its level than direction says.
+        NoteOutside: No window touches the history or the forecast.
+        NoteSkipped: The period is not longer than the event on the grid, no window acts in
+            the forecast before until, or a size no sentence can state.
+    """
+    first, end = _note_steps(note, ctx)
+    duration = 1 if note.kind == "spike" else end - first
+    period = round(note.every_ns / ctx.step_ns)
+    if period <= duration:
+        raise NoteSkipped(f"every: {_steps(period)} on the grid, not longer than the event's {_steps(duration)}")
+    until = None if note.until_ns is None else -((ctx.t0_ns - note.until_ns) // ctx.step_ns)
+    # The first window that ends inside the history or later.
+    reach = first + max(0, -((first + duration - 1 + len(ctx.values)) // period)) * period
+    if reach >= ctx.horizon or (until is not None and reach >= until):
+        raise NoteOutside("outside the history and the forecast")
+    upcoming = first if first >= 0 else first % period
+    current = upcoming - period
+    # A recurrence begun before the forecast can have a window still in force at step 0.
+    running = first < 0 and current + duration > 0 and (until is None or current < until)
+    if not running and upcoming >= ctx.horizon:
+        raise NoteSkipped(f"every: the next occurrence, {_position(upcoming)}, is past the forecast horizon")
+    if not running and until is not None and until <= upcoming:
+        raise NoteSkipped("until: the recurrence ends before its next occurrence in the forecast window")
+    stop = None if until is None else upcoming - (upcoming - until) // period * period
+    if note.kind != "limit":
+        _check_note_size(note, ctx, first)
+    stop_text = "" if stop is None else f", with none from {_position(stop)} on"
+    if note.kind == "spike":
+        sentence, hint = _spike_train_sentence(note, ctx, first, upcoming, period, stop_text)
+    else:
+        if stop is not None and stop <= upcoming:
+            start = f"the last one from {_position(current)}"
+        else:
+            start = f"the {'first' if first >= 0 else 'next'} from {_position(upcoming)}"
+        sentence, hint = _recurrence_sentence(note, ctx, first, duration, start, period, stop_text)
+    windows = _schedule_windows(first, duration, period, stop, ctx, already_running=first < 0)
+    if not windows:
+        # Only the running window acts, and it began before the history: the library keeps the anchor.
+        windows = ((-len(ctx.values), current + duration - 1),)
+    bound = {}
+    if note.kind == "limit":
+        bound = {"ceiling" if note.direction == "up" else "floor": float(_figure(note.value))}
+    return Statement(
+        sentence=sentence,
+        type={"spike": "spike", "shift": "level_shift", "limit": "censor"}[note.kind],
+        episodes=windows,
+        # As the library: no hint when the nearest window in the forecast began before it.
+        value_hints=() if running else (hint,),
+        **bound,
+    )
+
+
+def _cycle_mark(note: Note, ctx: SeriesContext) -> tuple[int, str, tuple[tuple[int, int], ...]]:
+    """The period of a cycle note, the clause placing its peak or trough, and that clause's episodes.
+
+    The next whole peak or trough in the forecast window (two, one period apart, for a point
+    the window holds twice); with none there, the one in force at step 0, or else the last one
+    before the window (system.md SEASONALITY).
+
+    Raises:
+        NoteSkipped: A period under MIN_CYCLE_STEPS, one the history repeats more than
+            MAX_CYCLE_REPEATS times, or a flat history.
+    """
+    period = round(note.every_ns / ctx.step_ns)
+    if period < MIN_CYCLE_STEPS:
+        raise NoteSkipped(f"every: {_steps(period)} on the grid; a cycle needs at least {MIN_CYCLE_STEPS}")
+    repeats = len(ctx.values) / period
+    if repeats > MAX_CYCLE_REPEATS:
+        raise NoteSkipped(
+            f"every: the history holds the cycle {_figure(repeats)} times, more than {MAX_CYCLE_REPEATS}; "
+            "the model sees it by itself"
+        )
+    if ctx.frame["std"] < FLAT_STD:
+        raise NoteSkipped("cycle: the history is flat")
+    first, end = _note_steps(note, ctx)
+    length = 1 if end is None else end - first
+    start = first % period
+    if start >= ctx.horizon:
+        start -= period
+    last = start + length - 1
+    point, span, last_point, last_span = _CYCLE_WORDS[note.direction]
+    if start < 0 <= last:
+        return period, f"{span} between {_position(start)} and {_position(last)}", ((start, last),)
+    if start < 0:
+        if length == 1:
+            return period, f"{last_point} {_position(start)}", ((start, last),)
+        return period, f"{last_span} between {-start} and {_position(last)}", ((start, last),)
+    if length > 1:
+        return period, f"{span} between {start} and {_position(last)}", ((start, last),)
+    if start + period < ctx.horizon:
+        later = start + period
+        return period, f"{point} {start} and {_position(later)}", ((start, start), (later, later))
+    return period, f"{point} {_position(start)}", ((start, start),)
+
+
+def _cycle_statements(
+    notes: list[Note], ctx: SeriesContext
+) -> tuple[list[tuple[Note, Statement]], list[tuple[Note, str]]]:
+    """Turn the cycle notes of one series into seasonality statements that share one sentence.
+
+    A peak and a trough of one period make one statement; at most MAX_CYCLES periods are
+    stated, the shortest.
+
+    Returns:
+        The applied notes with their statement (the peak and trough notes of a period share
+        one), and the skipped notes with the reason.
+    """
+    measured, skipped = [], []
+    for note in notes:
+        try:
+            measured.append((note, *_cycle_mark(note, ctx)))
+        except NoteSkipped as error:
+            skipped.append((note, str(error)))
+    stated = sorted({period for _, period, _, _ in measured})[:MAX_CYCLES]
+    marks: dict[int, dict[str, tuple]] = {period: {} for period in stated}
+    placed = []
+    for note, period, clause, episodes in measured:
+        if period not in marks:
+            reason = f"every: the series has {MAX_CYCLES} cycles of shorter periods, the most a sentence states"
+            skipped.append((note, reason))
+        elif note.direction in marks[period]:
+            mark = "peak" if note.direction == "up" else "trough"
+            skipped.append((note, f"cycle: another note gives the {mark} of the {period}-step cycle"))
+        else:
+            marks[period][note.direction] = (clause, episodes)
+            placed.append((note, period))
+    if not placed:
+        return [], skipped
+    # Highs, then lows.
+    clauses = {period: [marks[period][d][0] for d in ("up", "down") if d in marks[period]] for period in stated}
+    if len(stated) == 1:
+        sentence = f"a regular cycle, repeating every {_steps(stated[0])}, {', '.join(clauses[stated[0]])}."
+    else:
+        periods = ", ".join(map(str, stated[:-1])) + f" and {stated[-1]}"
+        cycles = ", ".join(f"the {period}-step cycle {' and '.join(clauses[period])}" for period in stated)
+        sentence = f"several overlapping cycles, with periods of {periods} steps, {cycles}."
+    statements = {}
+    for period in stated:
+        highs = marks[period].get("up", ("", ()))[1]
+        lows = marks[period].get("down", ("", ()))[1]
+        statements[period] = Statement(
+            sentence=sentence,
+            type="seasonality",
+            episodes=tuple(sorted(highs + lows)),
+            period_steps=period,
+            lows=tuple(start for start, _ in lows),
+        )
+    return [(note, statements[period]) for note, period in placed], skipped
+
+
+def _note_statement(note: Note, ctx: SeriesContext) -> Statement:
+    """Turn a note into the Chronos-3 statement it stands for (system.md TEMPLATES).
+
+    A cycle is stated alone here; the cycles of one series share a sentence through
+    _cycle_statements.
+
+    Args:
+        note: A note of any kind.
+        ctx: The series it applies to.
+
+    Raises:
+        NoteInvalid: The note contradicts the data: a value or the window's data on the other side.
+        NoteOutside: The event lies wholly outside the history and the forecast.
+        NoteSkipped: The note does not apply: nothing to tell the model, or a size, ramp,
+            limit, schedule or cycle no sentence can state.
+    """
+    if note.kind == "cycle":
+        applied, skipped = _cycle_statements([note], ctx)
+        if not applied:
+            raise NoteSkipped(skipped[0][1])
+        return applied[0][1]
+    if note.every_ns is not None:
+        return _recurring_statement(note, ctx)
+    if note.kind == "limit":
+        return _limit_statement(note, ctx)
+    statement_type, sentence_for = _ONE_OFF_NOTES[note.kind]
+    history, horizon = len(ctx.values), ctx.horizon
+    first, end = _note_steps(note, ctx)
+    last = _last_step(note, ctx, first, end)
+    if last < -history or first >= horizon:
+        raise NoteOutside("outside the history and the forecast")
+    if note.kind == "anomaly" and (first < -history or end > 0):
+        raise NoteSkipped("anomaly: its window is not inside the history")
+    if note.kind == "target" and first < 0:
+        raise NoteSkipped("target: its time is before the forecast window")
+    # The sentence of a trend that ended before the forecast states no level.
+    if note.kind == "trend" and note.value is not None and end <= 0:
+        raise NoteSkipped("value: the trend has ended before the forecast; only change_pct can state it")
+    _check_note_size(note, ctx, first)
+    sentence, hints = sentence_for(note, ctx, first, end, last)
+    return Statement(
+        sentence=sentence,
+        type=statement_type,
+        episodes=((max(first, -history), min(last, horizon - 1)),),
+        # As the library: no hint for an event that begins before the forecast.
+        value_hints=hints if first >= 0 else (),
+    )
+
+
+SeriesNotes = namedtuple("SeriesNotes", "applied skipped invalid unknown_database")
+# Fewest observed points the library measures a sentence's numbers against (context_frame's MIN_VALUES).
+MIN_NOTE_POINTS = 8
+
+
+def _note_span(note: Note, statement: Statement, ctx: SeriesContext) -> tuple[tuple[int, int], ...]:
+    """The (first, last) steps a note acts on: its statement's episodes, or for a bound without
+    episodes, from its start (the history's start at the earliest) to the end of the forecast."""
+    if statement.episodes:
+        return statement.episodes
+    first, _ = _note_steps(note, ctx)
+    return ((max(first, -len(ctx.values)), ctx.horizon - 1),)
+
+
+def _shared_step(first: tuple[tuple[int, int], ...], second: tuple[tuple[int, int], ...]) -> bool:
+    """Whether two sets of (first, last) step spans have a common step."""
+    return any(a <= d and c <= b for a, b in first for c, d in second)
+
+
+def _conflict(note: Note, other: Note) -> str | None:
+    """Why two notes acting on a common step cannot both hold (DESIGN 5.7), or None.
+
+    Checks one order of the pair; the caller checks both.
+    """
+    if note.kind == other.kind == "shift" and note.exact and other.exact and note.value != other.value:
+        return f"exact values {_figure(note.value)} and {_figure(other.value)} differ"
+    if note.kind == other.kind == "limit" and (note.direction, other.direction) == ("down", "up"):
+        if note.value > other.value:
+            return f"a floor at {_figure(note.value)} is above a ceiling at {_figure(other.value)}"
+    if note.kind == "shift" and note.exact and other.kind == "limit":
+        if other.direction == "up" and note.value > other.value:
+            return f"exact value {_figure(note.value)} is above a ceiling at {_figure(other.value)}"
+        if other.direction == "down" and note.value < other.value:
+            return f"exact value {_figure(note.value)} is below a floor at {_figure(other.value)}"
+    if note.kind == other.kind == "noise" and (note.direction, note.factor) != (other.direction, other.factor):
+        return "volatility of another direction or factor"
+    if note.kind == other.kind == "anomaly" and note.direction != other.direction:
+        return "an anomaly up and an anomaly down on the same steps"
+    if note.kind == other.kind == "target" and note.value != other.value:
+        return f"targets {_figure(note.value)} and {_figure(other.value)} at one moment"
+    return None
+
+
+def _cycle_conflict(statement: Statement) -> str | None:
+    """Why the peak and trough of one cycle period, sharing `statement`, cannot both hold, or None.
+
+    The library drops a seasonality whose episodes overlap.
+    """
+    if any(later[0] <= earlier[1] for earlier, later in itertools.pairwise(statement.episodes)):
+        return "the peak and the trough of one cycle fall on the same steps"
+    return None
+
+
+def _contradictions(applied: list[tuple[Note, Statement]], ctx: SeriesContext) -> list[tuple[Note, Note, str]]:
+    """Pairs of applied notes of one series that cannot both hold on a step they share (DESIGN 5.7).
+
+    Besides the rules of 5.7, the peak and trough of one cycle period contradict each other
+    when their marks overlap.
+
+    Args:
+        applied: The applied notes with their statements.
+        ctx: The series the notes apply to.
+
+    Returns:
+        (note, other note, what cannot hold) for each such pair, in the order of `applied`.
+    """
+    found = []
+    for (note, statement), (other, other_statement) in itertools.combinations(applied, 2):
+        if statement is other_statement:
+            conflict = _cycle_conflict(statement)
+        elif _shared_step(_note_span(note, statement, ctx), _note_span(other, other_statement, ctx)):
+            conflict = _conflict(note, other) or _conflict(other, note)
+        else:
+            conflict = None
+        if conflict:
+            found.append((note, other, conflict))
+    return found
+
+
+def _note_name(note: Note) -> str:
+    """The note as the reason of another note names it."""
+    when = "with no time" if note.time_ns is None else f"at {_iso(note.time_ns)}"
+    return f"the {note.kind} {note.direction} note {when}"
+
+
+def _body_note_error(note: Note, series: "Series", reason: str) -> ForecastError:
+    return ForecastError("bad_request", f"note {note.label()} for {series.field} {series.tags}: {reason}")
+
+
+def _refuse_contradictions(
+    applied: list[tuple[Note, Statement]], series: "Series", ctx: SeriesContext
+) -> dict[Note, str]:
+    """The notes of contradicting pairs, each with the reason of its first contradiction.
+
+    Raises:
+        ForecastError: bad_request when a body note is in such a pair.
+    """
+    refused = {}
+    for first, second, conflict in _contradictions(applied, ctx):
+        for note, other in ((first, second), (second, first)):
+            reason = f"contradicts {_note_name(other)}: {conflict}"
+            if note.origin == "body":
+                raise _body_note_error(note, series, reason)
+            refused.setdefault(note, reason)
+    return refused
+
+
+def _series_notes(
+    candidates: list[Note], series: "Series", source: str | None, req: ForecastRequest, ctx: SeriesContext
+) -> SeriesNotes:
+    """Turn the notes of a run into the statements of one series.
+
+    A body note that breaks a rule or contradicts another note fails the request; such a
+    table note goes to `invalid`. A note that does not apply is skipped with the reason,
+    except a table note wholly outside the history and the forecast, which is left out.
+
+    Args:
+        candidates: The run's notes, body notes laid over table notes.
+        series: The series.
+        source: The series' table; in query mode the query's only table, or None.
+        req: The request.
+        ctx: The series as the model reads it.
+
+    Returns:
+        The applied (note, statement) pairs (the peak and trough of one cycle period share a
+        statement), the skipped and invalid (note, reason) pairs, and the number of notes
+        naming a source_database the request cannot compare.
+
+    Raises:
+        ForecastError: bad_request for a body note that breaks a rule or is in a contradiction.
+    """
+    unknown_database, matched = 0, []
+    for note in candidates:
+        if _needs_database(note, req):
+            unknown_database += 1
+        elif _matches(note, series, source, req):
+            matched.append(note)
+    if np.count_nonzero(np.isfinite(ctx.values)) < MIN_NOTE_POINTS:
+        reason = f"too little history: fewer than {MIN_NOTE_POINTS} observed points"
+        return SeriesNotes([], [(note, reason) for note in matched], [], unknown_database)
+    applied, skipped, invalid = [], [], []
+    for note in matched:
+        if note.kind == "cycle":
+            continue
+        try:
+            applied.append((note, _note_statement(note, ctx)))
+        except NoteInvalid as error:
+            if note.origin == "body":
+                raise _body_note_error(note, series, str(error)) from None
+            invalid.append((note, str(error)))
+        except NoteSkipped as error:
+            if note.origin == "body" or not isinstance(error, NoteOutside):
+                skipped.append((note, str(error)))
+    cycles = [note for note in matched if note.kind == "cycle"]
+    while True:
+        cycle_applied, cycle_skipped = _cycle_statements(cycles, ctx)
+        refused = _refuse_contradictions(applied + cycle_applied, series, ctx)
+        invalid.extend(refused.items())
+        applied = [pair for pair in applied if pair[0] not in refused]
+        if not any(note.kind == "cycle" for note in refused):
+            break
+        # The cycles of a series share one sentence: state it again without the refused ones.
+        cycles = [note for note in cycles if note not in refused]
+    return SeriesNotes(applied + cycle_applied, skipped + cycle_skipped, invalid, unknown_database)
+
+
+# ---------------------------------------------------------------------------
 # Model loading
 # ---------------------------------------------------------------------------
 
@@ -996,10 +2299,15 @@ def _resolve(cfg: dict, scheduled: bool) -> ForecastRequest:
 _STATE_MODULE = "_influxdb3_chronos_forecasting_state"
 # Loaded models kept for later runs; the least recently used is dropped past this many.
 _MAX_LOADED_MODELS = 2
+# Why a model whose weights stayed on the meta device is refused.
+_MISSING_WEIGHTS = (
+    "The model loaded with weights missing. Another model loading at the same time "
+    "may have broken the transformers library; restart InfluxDB."
+)
 
 
 def _shared_state() -> types.ModuleType:
-    """The state every run shares: locks, loaded models and when each was last used."""
+    """The state every run shares: locks, loaded models, when each was last used, the notes model."""
     state = sys.modules.get(_STATE_MODULE)
     if state is None:
         candidate = types.ModuleType(_STATE_MODULE)
@@ -1007,11 +2315,14 @@ def _shared_state() -> types.ModuleType:
         candidate.pipelines = {}
         candidate.last_used = {}
         candidate.inference_locks = {}
+        candidate.text_encoders = {}
         # setdefault is atomic, so two first runs agree on one state.
         state = sys.modules.setdefault(_STATE_MODULE, candidate)
+    # The shared state may have been created without these.
     if not hasattr(state, "last_used"):
-        # The shared state may have been created without last_used.
         state.last_used = {}
+    if not hasattr(state, "text_encoders"):
+        state.text_encoders = {}
     return state
 
 
@@ -1038,11 +2349,7 @@ def _load_model(model_id: str, influxdb3_local, task_id: str):
                 load_secs = _time.time() - t0
                 # Another plugin loading a transformers model at the same time can still break it.
                 if any(t.is_meta for t in pipeline.model.parameters()):
-                    raise RuntimeError(
-                        "The model loaded with weights missing. Another model loading "
-                        "at the same time may have broken the transformers library; "
-                        "restart InfluxDB."
-                    )
+                    raise RuntimeError(_MISSING_WEIGHTS)
                 while len(state.pipelines) >= _MAX_LOADED_MODELS:
                     unused = min(state.pipelines, key=lambda name: state.last_used.get(name, 0.0))
                     state.pipelines.pop(unused)
@@ -1058,6 +2365,41 @@ def _inference_lock(pipeline) -> threading.Lock:
     """The lock that keeps forecasts on one shared model one at a time."""
     locks = _shared_state().inference_locks
     return locks.setdefault(id(pipeline), threading.Lock())
+
+
+def _text_encoder(pipeline, influxdb3_local, task_id: str):
+    """The notes model (Qwen3), loaded once per server and set on this Chronos-3 pipeline.
+
+    Every Chronos-3 model with the same text settings shares one copy. It loads now,
+    under the models' load lock, as its loader calls from_pretrained too.
+
+    Raises:
+        ForecastError: model_unavailable when the notes model does not load.
+    """
+    state = _shared_state()
+    spec = pipeline.text_encoder.spec
+    encoder = state.text_encoders.get(spec)
+    if encoder is None:
+        with state.load_lock:
+            encoder = state.text_encoders.get(spec)
+            if encoder is None:
+                encoder = pipeline.text_encoder
+                influxdb3_local.info(f"[{task_id}] Loading notes model {spec.model_id}...")
+                t0 = _time.time()
+                try:
+                    _, model = encoder._load()
+                    if any(t.is_meta for t in model.parameters()):
+                        raise RuntimeError(_MISSING_WEIGHTS)
+                except Exception as exc:
+                    # A half-loaded encoder would be reused as loaded on the next call.
+                    encoder.unload()
+                    raise ForecastError(
+                        "model_unavailable", f"cannot load the notes model {spec.model_id!r}: {exc}"
+                    ) from exc
+                state.text_encoders[spec] = encoder
+                influxdb3_local.info(f"[{task_id}] Notes model loaded in {_time.time() - t0:.1f}s")
+    pipeline.text_encoder = encoder
+    return encoder
 
 
 # ---------------------------------------------------------------------------
@@ -1493,7 +2835,7 @@ def _read_query(influxdb3_local, req: ForecastRequest, task_id: str) -> tuple[li
     if not values:
         raise ForecastError("bad_request", "no numeric column to forecast in query result")
     if req.write_results:
-        _refuse_clashing_keys(keys, req.levels, "query column")
+        _refuse_clashing_keys(keys, req.levels, "query column", req.notes_enabled)
 
     groups: dict[tuple, list] = {}
     for row in rows:
@@ -1682,20 +3024,83 @@ def _predict(pipeline, inputs: list, horizon: int, quantiles: list) -> tuple[lis
     Returns:
         Per input, a [horizon][len(quantiles)] list, and the milliseconds spent.
     """
+    # Chronos-3 forecasts each series on its own, never learning across the batch.
+    extra = {"cross_learning": False} if isinstance(pipeline, Chronos3Pipeline) else {}
     with _inference_lock(pipeline):
         t0 = _time.time()
         output, _ = pipeline.predict_quantiles(
-            inputs=inputs, prediction_length=horizon, quantile_levels=quantiles
+            inputs=inputs, prediction_length=horizon, quantile_levels=quantiles, **extra
         )
         inference_ms = (_time.time() - t0) * 1000
     if isinstance(output, list):
-        # Chronos-2: one (variates, horizon, quantiles) tensor per input; the
+        # Chronos-2 and Chronos-3: one (variates, horizon, quantiles) tensor per input; the
         # forecast field is the first variate.
         matrices = [tensor[0] if tensor.dim() == 3 else tensor for tensor in output]
     else:
         matrices = [output[i] for i in range(output.shape[0])]
     # Quantile heads can cross; sorted per step, a lower bound never exceeds the forecast.
     return [matrix.sort(dim=-1).values.tolist() for matrix in matrices], inference_ms
+
+
+def _predict_noted(
+    pipeline, encoder, items: list[tuple[Series, tuple[Statement, ...]]], length: int, quantiles: list
+) -> tuple[list, float]:
+    """Forecast series with notes through predict_df, one call per grid step, as it takes one freq.
+
+    Args:
+        pipeline: A Chronos3Pipeline whose text_encoder is encoder.
+        encoder: The shared notes model, from _text_encoder.
+        items: Each series with its statements.
+        length: Steps to forecast.
+        quantiles: The quantile levels, ascending.
+
+    Returns:
+        Per item, in order, a [length][len(quantiles)] list with each row sorted, and the
+        milliseconds spent.
+    """
+    matrices: list = [None] * len(items)
+    inference_ms = 0.0
+    by_step: dict[int, list[int]] = {}
+    for i, (series, _) in enumerate(items):
+        by_step.setdefault(series.step_ns, []).append(i)
+    columns = [str(q) for q in quantiles]
+    for step_ns, indices in by_step.items():
+        freq = pd.tseries.frequencies.to_offset(pd.Timedelta(step_ns, "ns")).freqstr
+        frames, texts = [], {}
+        for i in indices:
+            series, statements = items[i]
+            # Zero-padded, so the ids sort as text in the order of items.
+            item_id = f"{i:06d}"
+            frame = {
+                "item_id": item_id,
+                "timestamp": pd.to_datetime(series.times, unit="ns"),
+                "target": series.values,
+            }
+            # In name order, as predict_quantiles stacks a dict of covariates; a gap is NaN.
+            for j, (_, column) in enumerate(sorted(series.covariates, key=lambda pair: pair[0])):
+                frame[f"__cov{j}"] = np.asarray(column, dtype=float)
+            frames.append(pd.DataFrame(frame))
+            texts[item_id] = ItemTranslation(
+                cutoff=pd.Timestamp(series.times[-1], unit="ns"), statements=tuple(statements)
+            )
+        notes = ForecastTexts(freq, length, pipeline.model.text_config.text_version, items=texts)
+        # The model's lock first, then the shared encoder's, always in this order.
+        with _inference_lock(pipeline), _inference_lock(encoder):
+            t0 = _time.time()
+            output = pipeline.predict_df(
+                pd.concat(frames, ignore_index=True),
+                prediction_length=length,
+                quantile_levels=quantiles,
+                freq=freq,
+                text=notes,
+                cross_learning=False,
+            )
+            inference_ms += (_time.time() - t0) * 1000
+        for i in indices:
+            rows = output.loc[output["item_id"] == f"{i:06d}", columns].to_numpy(dtype=float)
+            # Quantile heads can cross: sorted per step, as in _predict.
+            matrices[i] = np.sort(rows, axis=1).tolist()
+    return matrices, inference_ms
 
 
 def _finite(value) -> float | None:
@@ -1744,8 +3149,8 @@ def _backtest_result(matrix: list, actual: list, level_columns: list, median: in
     return {"points": len(pairs), "coverage": coverage, "mae": _finite(mae)}
 
 
-def _forecast_lines(req, series, points, source, run_time, points_read, row_columns):
-    """The stored rows of one forecast, one per point."""
+def _forecast_lines(req, series, points, source, run_time, points_read, row_columns, notes):
+    """The stored rows of one forecast, one per point; notes, the applied notes, is written unless None."""
     target = req.target_measurement or f"_forecasts.{source}"
     last = series.times[-1]
     lines = []
@@ -1768,9 +3173,10 @@ def _forecast_lines(req, series, points, source, run_time, points_read, row_colu
             line.int64_field("step", step)
             .int64_field("points_read", points_read)
             .string_field("run_time", run_time)
-            .time_ns(last + step * series.step_ns)
         )
-        lines.append(line)
+        if notes is not None:
+            line = line.int64_field("notes", notes)
+        lines.append(line.time_ns(last + step * series.step_ns))
     return lines
 
 
@@ -1798,10 +3204,11 @@ def _pipeline_for(influxdb3_local, req: ForecastRequest, task_id: str):
         raise ForecastError(
             "model_unavailable", f"cannot load model {req.model!r}: {exc}"
         ) from exc
-    # Only Chronos-2 takes covariates; the loaded class tells, whatever the model's name.
-    if req.covariate_fields and not isinstance(pipeline, Chronos2Pipeline):
+    # Only Chronos-2 and Chronos-3 take covariates; the loaded class tells, whatever the model's name.
+    if req.covariate_fields and not isinstance(pipeline, (Chronos2Pipeline, Chronos3Pipeline)):
         raise ForecastError(
-            "bad_request", f"covariate_fields requires a Chronos-2 model, got {req.model!r}"
+            "bad_request",
+            f"covariate_fields requires a Chronos-2 or Chronos-3 model, got {req.model!r}",
         )
     return pipeline
 
@@ -1826,6 +3233,168 @@ def _too_few_message(req: ForecastRequest, observed: int) -> str:
                     f"bucket{'s' if whole != 1 else ''}"
                 )
     return message
+
+
+# A run's notes, by id of each series: its SeriesNotes and the statements of its forecast and
+# backtest inputs; the run warnings; the notes model, or None.
+NotesRun = namedtuple("NotesRun", "per_series statements check_statements warnings encoder")
+
+
+def _without_text_reason(req: ForecastRequest, pipeline, longest: int, length: int) -> str | None:
+    """Why the model cannot take notes in this run, or None.
+
+    Args:
+        req: The request.
+        pipeline: The loaded model.
+        longest: The longest forecast horizon of the run's series.
+        length: Steps of the model call; more than longest when backtest_points is.
+    """
+    if not isinstance(pipeline, Chronos3Pipeline) or pipeline.text_encoder is None:
+        return f"notes need a Chronos-3 model, got {req.model!r}"
+    native = pipeline.model_prediction_length
+    if longest > native:
+        return f"notes need a horizon of at most {native} points, got {longest}"
+    if length > native:
+        return f"notes need a model call of at most {native} points; backtest_points makes it {length}"
+    return None
+
+
+def _distinct_statements(applied: list[tuple[Note, Statement]]) -> tuple[Statement, ...]:
+    """The statements of applied notes, each once by identity, in order of first appearance.
+
+    The peak and trough of one cycle period share a statement, which the model reads once.
+    """
+    by_identity: dict[int, Statement] = {}
+    for _, statement in applied:
+        by_identity.setdefault(id(statement), statement)
+    return tuple(by_identity.values())
+
+
+def _backtest_statements(
+    req: ForecastRequest, ready: list, checks: dict, per_series: dict, source: str | None
+) -> dict[int, tuple[Statement, ...]]:
+    """The statements of each backtest input, built again from its cut from the applied notes only.
+
+    A backtest forecasts backtest_points steps, so a note past them does not apply.
+
+    Returns:
+        By id of the series, the statements of its backtest input, for inputs that have any.
+    """
+    found = {}
+    for series in ready:
+        applied = per_series[id(series)].applied
+        if id(series) not in checks or not applied:
+            continue
+        check = checks[id(series)][0]
+        # As table notes: one that does not hold at the cut is left out of the backtest, silently.
+        notes = [dataclasses.replace(note, origin="table") for note, _ in applied]
+        ctx = _series_context(check.values, check.times, check.step_ns, req.backtest_points)
+        held = _series_notes(notes, check, source, req, ctx).applied
+        if held:
+            found[id(series)] = _distinct_statements(held)
+    return found
+
+
+def _plan_notes(
+    influxdb3_local,
+    req: ForecastRequest,
+    pipeline,
+    ready: list,
+    checks: dict,
+    horizons: dict,
+    length: int,
+    source: str | None,
+    task_id: str,
+) -> NotesRun:
+    """Read the run's notes, turn them into each input's statements and load the notes model.
+
+    Table notes the run cannot use are left out with a reason; run warnings and invalid
+    table notes are logged, at most MAX_INVALID_NOTE_LINES invalid notes one by one. A
+    series' notes are measured against its own horizon, which may be shorter than the model call.
+
+    Args:
+        influxdb3_local: The runtime client.
+        req: The request, with notes enabled.
+        pipeline: The loaded model.
+        ready: The series to forecast, as the model reads them.
+        checks: Backtest inputs by id of their series, from _split_backtest.
+        horizons: Forecast points of each series, by id.
+        length: Steps of the model call: the longest horizon, or backtest_points when longer.
+        source: The series' table; in query mode the query's only table, or None.
+        task_id: Prefix of the log lines.
+
+    Returns:
+        By id of each series: its notes, and the statements of its forecast and backtest
+        inputs that have any; the run warnings; the notes model, when some input has statements.
+
+    Raises:
+        ForecastError: bad_request for body notes the model cannot take or that break a rule;
+            model_unavailable when the notes model does not load and a body note applies.
+    """
+    warnings: list[str] = []
+    invalid_rows: list[str] = []
+    per_series: dict[int, SeriesNotes] = {}
+    reason = _without_text_reason(req, pipeline, max(horizons.values()), length)
+    if reason:
+        if req.body_notes:
+            raise ForecastError("bad_request", reason)
+        warnings.append(f"{reason}; forecasting without notes")
+    else:
+        span_end_ns = max(series.times[-1] + horizons[id(series)] * series.step_ns for series in ready)
+        table = _read_table_notes(influxdb3_local, req, span_end_ns)
+        warnings += table.warnings
+        invalid_rows = [f"note {label} in {req.notes_table!r}: {why}" for label, why in table.invalid]
+        candidates = _overlay(table.notes, list(req.body_notes))
+        if candidates:
+            for series in ready:
+                ctx = _series_context(series.values, series.times, series.step_ns, horizons[id(series)])
+                per_series[id(series)] = _series_notes(candidates, series, source, req, ctx)
+        # Every series counts the same notes, so the count is reported once.
+        unknown = max((notes.unknown_database for notes in per_series.values()), default=0)
+        if unknown:
+            warnings.append(
+                f"{unknown} notes name a source_database; set source_database so the plugin can match them"
+            )
+
+    statements = {key: _distinct_statements(notes.applied) for key, notes in per_series.items() if notes.applied}
+    check_statements, encoder = {}, None
+    if statements:
+        try:
+            encoder = _text_encoder(pipeline, influxdb3_local, task_id)
+        except ForecastError as exc:
+            if any(note.origin == "body" for notes in per_series.values() for note, _ in notes.applied):
+                raise
+            warnings.append(f"{exc.message}; forecasting without notes")
+            per_series = {
+                key: notes._replace(
+                    applied=[], skipped=notes.skipped + [(note, exc.message) for note, _ in notes.applied]
+                )
+                for key, notes in per_series.items()
+            }
+            statements = {}
+        else:
+            check_statements = _backtest_statements(req, ready, checks, per_series, source)
+
+    invalid_data = [
+        f"note {note.label()} for {series.field} {series.tags}: {why}"
+        for series in ready
+        if id(series) in per_series
+        for note, why in per_series[id(series)].invalid
+    ]
+    for text in warnings + _capped_invalid(invalid_rows + invalid_data, req.notes_table):
+        influxdb3_local.warn(f"[{task_id}] notes: {text}")
+    warnings += _capped_invalid(invalid_rows, req.notes_table)
+    return NotesRun(per_series, statements, check_statements, warnings, encoder)
+
+
+def _notes_result(notes: SeriesNotes | None) -> dict:
+    """A series' notes as the response reports them: the applied, and the skipped with their reasons."""
+    if notes is None:
+        return {"applied": [], "skipped": []}
+    return {
+        "applied": [note.label() for note, _ in notes.applied],
+        "skipped": [{**note.label(), "reason": why} for note, why in notes.invalid + notes.skipped],
+    }
 
 
 def _run_forecast(influxdb3_local, req: ForecastRequest, task_id: str) -> dict:
@@ -1908,7 +3477,7 @@ def _run_forecast(influxdb3_local, req: ForecastRequest, task_id: str) -> dict:
                     f"passed as missing"
                 )
 
-    outputs, backtests = {}, {}
+    outputs, backtests, notes = {}, {}, None
     if ready:
         quantiles, bounds = _quantile_plan(pipeline, req.levels)
         horizons = {id(series): _horizon_points(req, series.step_ns) for series in ready}
@@ -1922,11 +3491,31 @@ def _run_forecast(influxdb3_local, req: ForecastRequest, task_id: str) -> dict:
                 f"[{task_id}] {length} forecast points are past the model's native "
                 f"{native}; they are extended autoregressively, at lower quality"
             )
-        # One model call: the forecasts first, then the backtests.
-        inputs = [_model_input(series, req) for series in ready]
-        inputs += [_model_input(checks[id(series)][0], req) for series in checked]
+        if req.notes_enabled:
+            notes = _plan_notes(influxdb3_local, req, pipeline, ready, checks, horizons, length, source, task_id)
+        statements = notes.statements if notes else {}
+        check_statements = notes.check_statements if notes else {}
+        # The forecasts first, then the backtests, each with its statements: inputs with
+        # statements go to one noted call, the others to one plain call.
+        entries = [(series, statements.get(id(series), ())) for series in ready]
+        entries += [(checks[id(series)][0], check_statements.get(id(series), ())) for series in checked]
+        plain = [i for i, entry in enumerate(entries) if not entry[1]]
+        noted = [i for i, entry in enumerate(entries) if entry[1]]
+        inputs = [_model_input(entries[i][0], req) for i in plain]
+        matrices, inference_ms = [None] * len(entries), 0.0
         try:
-            matrices, inference_ms = _predict(pipeline, inputs, length, quantiles)
+            if plain:
+                found, spent = _predict(pipeline, inputs, length, quantiles)
+                inference_ms += spent
+                for i, matrix in zip(plain, found):
+                    matrices[i] = matrix
+            if noted:
+                found, spent = _predict_noted(
+                    pipeline, notes.encoder, [entries[i] for i in noted], length, quantiles
+                )
+                inference_ms += spent
+                for i, matrix in zip(noted, found):
+                    matrices[i] = matrix
         except Exception as exc:
             raise ForecastError("internal", f"inference failed: {exc}") from exc
         influxdb3_local.info(
@@ -1967,7 +3556,7 @@ def _run_forecast(influxdb3_local, req: ForecastRequest, task_id: str) -> dict:
             )
 
     run_time = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    row_columns = _forecast_row_columns(req.levels)
+    row_columns = _forecast_row_columns(req.levels, req.notes_enabled)
     lines = []
     for series in series_list:
         result = {"field": series.field, "tags": series.tags}
@@ -1988,12 +3577,16 @@ def _run_forecast(influxdb3_local, req: ForecastRequest, task_id: str) -> dict:
         if req.backtest_points:
             # None when the series is too short for a backtest.
             result["backtest"] = backtests.get(id(series))
+        applied = None
+        if req.notes_enabled:
+            result["notes"] = _notes_result(notes.per_series.get(id(series)))
+            applied = len(result["notes"]["applied"])
         response["results"].append(result)
         if req.write_results:
             try:
                 lines.extend(
                     _forecast_lines(
-                        req, series, points, source, run_time, series.observed, row_columns
+                        req, series, points, source, run_time, series.observed, row_columns, applied
                     )
                 )
             except Exception as exc:
@@ -2001,6 +3594,8 @@ def _run_forecast(influxdb3_local, req: ForecastRequest, task_id: str) -> dict:
                 raise ForecastError(
                     "internal", f"forecast computed but its rows cannot be built: {exc}"
                 ) from exc
+    if notes and notes.warnings:
+        response["notes_warnings"] = notes.warnings
 
     if req.write_results:
         _write(influxdb3_local, req, lines, task_id)
@@ -2011,9 +3606,62 @@ def _error_body(exc: ForecastError) -> dict:
     return {"status": "error", "code": exc.code, "message": exc.message}
 
 
+# The plugin's requirements.txt.
+REQUIRED_PACKAGES = ("chronos-forecasting>=3.0.0,<4", "torch>=2.7,<3", "influxdata-plugin-utils>=0.5.0,<1")
+
+
+def _package_hint() -> str:
+    """What to do about packages that failed to import, by the installed chronos-forecasting."""
+    try:
+        installed = importlib.metadata.version("chronos-forecasting")
+    except importlib.metadata.PackageNotFoundError:
+        installed = None
+    if installed and installed.split(".")[0] == "3":
+        return (
+            f"chronos-forecasting {installed} is installed: restart InfluxDB "
+            "if packages were installed or upgraded while it was running"
+        )
+    return "install " + " ".join(f'"{package}"' for package in REQUIRED_PACKAGES) + " and restart InfluxDB"
+
+
+def _packages_error() -> str | None:
+    """Why the plugin's packages failed to import and what to do, or None when they imported."""
+    if PACKAGES_ERROR is None:
+        return None
+    return f"{type(PACKAGES_ERROR).__name__}: {PACKAGES_ERROR}; {_package_hint()}"
+
+
 # ===========================================================================
 # Entry point: HTTP trigger
 # ===========================================================================
+
+
+# Notes one request body may carry.
+MAX_BODY_NOTES = 100
+
+
+def _body_notes(raw) -> tuple:
+    """The notes of a request body, each validated; one breaking a rule, or too many, refuses the request."""
+    if not _given(raw):
+        return ()
+    if not isinstance(raw, list) or not all(isinstance(item, dict) for item in raw):
+        raise ForecastError("bad_request", "notes must be a list of objects")
+    if len(raw) > MAX_BODY_NOTES:
+        raise ForecastError(
+            "bad_request", f"notes: {len(raw)} notes, more than the {MAX_BODY_NOTES} a request may carry"
+        )
+    notes: list = []
+    first_index: dict[tuple, int] = {}
+    for index, item in enumerate(raw):
+        try:
+            note = _parse_note(item, "body")
+        except NoteInvalid as exc:
+            raise ForecastError("bad_request", f"notes[{index}]: {exc}") from exc
+        earlier = first_index.setdefault(note.key, index)
+        if earlier != index:
+            raise ForecastError("bad_request", f"notes[{index}] repeats the key of notes[{earlier}] (twice)")
+        notes.append(note)
+    return tuple(notes)
 
 
 def process_request(
@@ -2034,21 +3682,27 @@ def process_request(
         status of the error code.
     """
     task_id = str(uuid.uuid4())[:8]
+    packages_error = _packages_error()
+    if packages_error:
+        influxdb3_local.error(f"[{task_id}] internal: {packages_error}")
+        return {"status": "error", "code": "internal", "message": packages_error}, HTTP_STATUS["internal"]
     try:
         _refuse_unknown_headers(request_headers)
         try:
+            body = parse_json_body(request_body, BODY_KEYS)
+            body_notes = _body_notes(body.pop("notes", None))
             cfg = _load_settings(
                 args,
                 SETTING_NAMES,
                 (
-                    parse_json_body(request_body, REQUEST_KEYS),
+                    body,
                     parse_request_headers(request_headers, HEADER_KEYS),
                     parse_query_parameters(query_parameters, REQUEST_KEYS),
                 ),
             )
         except ValueError as exc:
             raise ForecastError("bad_request", str(exc)) from exc
-        req = _resolve(cfg, scheduled=False)
+        req = _resolve(cfg, scheduled=False, body_notes=body_notes)
         influxdb3_local.info(
             f"[{task_id}] Forecast request: "
             f"{'query' if req.query else f'{req.source_measurement}.{req.field}'}, "
@@ -2084,6 +3738,10 @@ def process_scheduled_call(
         None. Errors go to the plugin log with their code.
     """
     task_id = str(uuid.uuid4())[:8]
+    packages_error = _packages_error()
+    if packages_error:
+        influxdb3_local.error(f"[{task_id}] internal: {packages_error}")
+        return None
     try:
         try:
             cfg = _load_settings(args, SCHEDULED_NAMES)

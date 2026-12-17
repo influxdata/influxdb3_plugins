@@ -3384,6 +3384,36 @@ def test_repeated_and_limit_statements_match_the_library_reading(fields, sentenc
     assert_read_alike(result, library_reading(result, fields["direction"], ctx, anchor))
 
 
+SHIFT_EVERY_3H = {"kind": "shift", "direction": "down", "value": 70, "every": "3h"}
+SPIKE_EVERY_2H = {"kind": "spike", "direction": "up", "value": 130, "every": "2h"}
+
+
+# The first occurrence lies before the 96-step history, the latest one in it.
+@pytest.mark.parametrize("first, latest", [
+    # a window in force at step 0
+    ({"time": at(-122), "end_time": at(-118), **SHIFT_EVERY_3H}, {"time": at(-2), "end_time": at(2), **SHIFT_EVERY_3H}),
+    # the next window 2 steps into the forecast
+    ({"time": at(-118), "end_time": at(-114), **SHIFT_EVERY_3H}, {"time": at(-10), "end_time": at(-6), **SHIFT_EVERY_3H}),
+    ({"time": at(-104), **SPIKE_EVERY_2H}, {"time": at(-8), **SPIKE_EVERY_2H}),
+])
+def test_a_recurrence_begun_before_the_history_reads_as_its_latest_occurrence(first, latest):
+    result = statement(**first)
+
+    assert result == statement(**latest)
+    assert "about 30" in result.sentence or "roughly 30 in height" in result.sentence
+
+
+def test_a_recurrence_value_is_measured_outside_its_own_windows():
+    # windows of 8 steps every 12 hold 70 against a level of 100; the last one ends at the forecast start
+    values = [70.0 if (step + 92) % 12 < 8 else 100.0 for step in range(-96, 0)]
+
+    result = statement(note_ctx(values), time=at(-92), end_time=at(-84), kind="shift", direction="down", value=70,
+                       every="3h")
+
+    assert result.sentence == ("a recurring downward level shift, for 8 steps every 12 steps, the next from 4 steps "
+                               "into the forecast window, with a height about 30.")
+
+
 def test_limit_beyond_the_observed_range_is_a_share_of_it():
     ctx = note_ctx()
     result = statement(ctx, time=at(-100), kind="limit", direction="up", value=edge(ctx, "up", 0.25))

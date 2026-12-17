@@ -595,7 +595,8 @@ Write notes like any other data:
   two notes. A period the history repeats more than about 10 times is skipped, as the model sees such a cycle by
   itself. `end_time` must be less than half of `every` after `time`.
 - `every` and `until` repeat a `shift`, `limit` or `spike`; `until` needs `every`, and `every` must be longer than the
-  event. Monthly repeats are not supported.
+  event. Monthly repeats are not supported. The `value` of a repeated note is measured against the series' level
+  outside the note's own windows, so `time` can be its first occurrence however long ago.
 - `end_time` and `until` must be later than `time`; `change_pct` is above 0; `factor` is above 1.
 - Times snap to the grid of the series; a ramp is counted in grid steps (`ramp / step`, rounded). A ramp shorter than
   2 steps is not stated.

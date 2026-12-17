@@ -1588,26 +1588,42 @@ def _last_step(note: Note, ctx: SeriesContext, first: int, end: int | None) -> i
     return ctx.horizon - 1 if end is None else end - 1
 
 
-def _value_level(ctx: SeriesContext, first: int) -> float:
+def _value_level(ctx: SeriesContext, first: int, repeat: tuple[int, int] | None = None) -> float:
     """The level a note's value is measured against.
 
     The recent level for an event that starts in the forecast; for one that began in the
     history, the level before it, by the same rule (the history after its start holds the event).
+    For a repeated note the rule runs over the history outside its windows, as they hold the event.
+
+    Args:
+        ctx: The series.
+        first: Start step of the event, or of the first window of a repeated note.
+        repeat: Steps a window of a repeated note lasts, and steps between window starts.
 
     Raises:
-        NoteSkipped: The event began before the observed history.
+        NoteSkipped: The history has no observed point free of the event.
     """
     if first >= 0:
         return ctx.frame["recent"]
-    before = ctx.values[: max(len(ctx.values) + first, 0)]
-    before = before[np.isfinite(before)]
-    if not before.size:
+    steps = np.arange(-len(ctx.values), 0)
+    held = steps >= first
+    if repeat is not None:
+        held &= (steps - first) % repeat[1] < repeat[0]
+    free = ctx.values[~held]
+    free = free[np.isfinite(free)]
+    if not free.size:
         raise NoteSkipped("value: the event started before the observed history, so there is no level before it")
-    return float(np.median(before[-max(8, before.size // 8) :]))
+    return float(np.median(free[-max(8, free.size // 8) :]))
 
 
-def _check_note_size(note: Note, ctx: SeriesContext, first: int) -> None:
+def _check_note_size(note: Note, ctx: SeriesContext, first: int, repeat: tuple[int, int] | None = None) -> None:
     """Refuse a size the series contradicts or cannot carry.
+
+    Args:
+        note: The note.
+        ctx: The series.
+        first: Start step of the event, or of the first window of a repeated note.
+        repeat: Steps a window of a repeated note lasts, and steps between window starts.
 
     Raises:
         NoteInvalid: The value is on the other side of its level than direction says.
@@ -1618,8 +1634,11 @@ def _check_note_size(note: Note, ctx: SeriesContext, first: int) -> None:
         raise NoteSkipped("change_pct: the series' recent level is 0")
     if note.value is None:
         return
-    level = _value_level(ctx, first)
-    level_name = "the recent level" if first >= 0 else "the level before the event"
+    level = _value_level(ctx, first, repeat)
+    if first >= 0:
+        level_name = "the recent level"
+    else:
+        level_name = "the level before the event" if repeat is None else "the level outside its windows"
     if not note.exact and abs(note.value - level) <= NEAR_RECENT_SHARE * ctx.frame["range"]:
         raise NoteSkipped(f"value: {_figure(note.value)} is about {level_name} {_figure(level)}")
     up = note.direction == "up"
@@ -1890,7 +1909,7 @@ def _spike_train_sentence(note: Note, ctx: SeriesContext, first: int, upcoming: 
         quantity = f"reaching roughly {_figure(note.change_pct)}% of its recent level in height"
         hint = _pct_hint(note, ctx.frame)
     else:
-        size = _figure(abs(note.value - _value_level(ctx, first)))
+        size = _figure(abs(note.value - _value_level(ctx, first, (1, period))))
         quantity, hint = f"reaching roughly {size} in height", _change_hint(ctx.frame, float(size), up)
     sentence = (
         f"a regular {'positive' if up else 'negative'} series of spikes, {_SPIKE_TRAIN_SHAPES[note.shape or 'bell']}, "
@@ -1914,7 +1933,7 @@ def _recurrence_sentence(
         elif note.exact:
             quantity, hint = f"with the series at exactly {_figure(note.value)} each time", float(_figure(note.value))
         else:
-            size = _figure(abs(note.value - _value_level(ctx, first)))
+            size = _figure(abs(note.value - _value_level(ctx, first, (duration, period))))
             quantity, hint = f"with a height about {size}", _change_hint(ctx.frame, float(size), up)
     sentence = f"{head}, for {_steps(duration)} every {_steps(period)}, {start}, {quantity}{stop}."
     return sentence, hint
@@ -1949,7 +1968,7 @@ def _recurring_statement(note: Note, ctx: SeriesContext) -> Statement:
         raise NoteSkipped("until: the recurrence ends before its next occurrence in the forecast window")
     stop = None if until is None else upcoming - (upcoming - until) // period * period
     if note.kind != "limit":
-        _check_note_size(note, ctx, first)
+        _check_note_size(note, ctx, first, (duration, period))
     stop_text = "" if stop is None else f", with none from {_position(stop)} on"
     if note.kind == "spike":
         sentence, hint = _spike_train_sentence(note, ctx, first, upcoming, period, stop_text)

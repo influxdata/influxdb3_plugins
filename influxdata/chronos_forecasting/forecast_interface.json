@@ -91,6 +91,54 @@
       "min_points": 10,
       "max_history_points": 8192,
       "max_horizon_steps": 1024
+    },
+    {
+      "id": "amazon/chronos-3-tiny",
+      "label": "Chronos-3 (tiny)",
+      "description": "Newest; takes covariates; 50 MB download",
+      "default": false,
+      "levels": [
+        0.5,
+        0.8,
+        0.9,
+        0.95,
+        0.99
+      ],
+      "min_points": 10,
+      "max_history_points": 32768,
+      "max_horizon_steps": 1024
+    },
+    {
+      "id": "amazon/chronos-3-mini",
+      "label": "Chronos-3 (mini)",
+      "description": "Newest; takes covariates; 93 MB download",
+      "default": false,
+      "levels": [
+        0.5,
+        0.8,
+        0.9,
+        0.95,
+        0.99
+      ],
+      "min_points": 10,
+      "max_history_points": 32768,
+      "max_horizon_steps": 1024
+    },
+    {
+      "id": "amazon/chronos-3-small",
+      "label": "Chronos-3 (small)",
+      "description": "Newest; takes covariates; 311 MB download",
+      "default": false,
+      "levels": [
+        0.5,
+        0.8,
+        0.9,
+        0.95,
+        0.99
+      ],
+      "min_points": 10,
+      "max_history_points": 32768,
+      "max_horizon_steps": 1024
     }
   ],
   "advanced_params": [
@@ -103,6 +151,14 @@
       "name": "history_end",
       "type": "string",
       "default": "latest"
+    },
+    {
+      "name": "notes_table",
+      "type": "string"
+    },
+    {
+      "name": "notes_database",
+      "type": "string"
     }
   ]
 }

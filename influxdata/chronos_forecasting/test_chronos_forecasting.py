@@ -6,6 +6,8 @@ recognises each query, it does not run SQL, so what the server does with that SQ
 for the live test plan.
 """
 
+import importlib.metadata
+import importlib.util
 import itertools
 import json
 import math
@@ -18,6 +20,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
+import pandas as pd
 import pytest
 import torch
 
@@ -111,7 +114,11 @@ class FakeLocal:
         fail=None,
         write_error=None,
         before_history=None,
+        notes=None,
+        notes_schema=None,
     ):
+        self.notes = notes  # None: no notes table
+        self.notes_schema = notes_schema
         self.rows = list(rows)
         self.schema = SCHEMA if schema is None else schema
         self.query_rows = list(query_rows)
@@ -131,9 +138,18 @@ class FakeLocal:
             if fragment in sql:
                 raise error
         if "information_schema.columns" in sql:
+            if params["table"] == "forecast_notes" and self.notes is not None:
+                return [{"column_name": n, "data_type": t} for n, t in self._notes_columns().items()]
             if params["table"] != "cpu":
                 return []
             return [{"column_name": n, "data_type": t} for n, t in self.schema.items()]
+        if 'FROM "forecast_notes"' in sql:
+            span_end = plugin._to_ns(params["span_end"])
+            return sorted(
+                (dict(row) for row in self.notes if row["time"] <= span_end),
+                key=lambda row: row["time"],
+                reverse=True,
+            )
         if sql.startswith("EXPLAIN"):
             plan = "\n".join(f"  TableScan: {name} projection=[time]" for name in self.explain)
             return [
@@ -149,6 +165,19 @@ class FakeLocal:
                 self.before_history()
             return self._history(sql)
         return [dict(row) for row in self.query_rows]
+
+    def _notes_columns(self) -> dict:
+        """The notes table's schema: given, or from the rows (these strings are tags, the rest typed by value)."""
+        if self.notes_schema is not None:
+            return self.notes_schema
+        tags = {"kind", "direction", "host", "source_measurement"}
+        types = {bool: "Boolean", int: "Int64", float: "Float64"}
+        return {
+            name: TAG if name in tags else types.get(type(value), "Utf8")
+            for row in self.notes
+            for name, value in row.items()
+            if value is not None
+        }
 
     def _with_field(self, sql: str) -> list:
         """The rows with the forecast field, within the time bounds passed as parameters."""
@@ -289,20 +318,21 @@ class FakePipeline:
         self.error = None
         self.__dict__.update(attributes)
 
-    def _record(self, inputs, length, levels):
+    def _record(self, inputs, length, levels, kwargs=None):
         self.calls.append(
             SimpleNamespace(
                 inputs=inputs,
                 length=length,
                 quantiles=levels,
+                kwargs=kwargs or {},
                 locked=plugin._inference_lock(self).locked(),
             )
         )
         if self.error:
             raise self.error
 
-    def predict_quantiles(self, inputs, prediction_length, quantile_levels):
-        self._record(inputs, prediction_length, quantile_levels)
+    def predict_quantiles(self, inputs, prediction_length, quantile_levels, **kwargs):
+        self._record(inputs, prediction_length, quantile_levels, kwargs)
         output = torch.stack(
             [flat_forecast(v, prediction_length, quantile_levels, self.crossing) for v in inputs]
         )
@@ -316,8 +346,8 @@ class FakeChronos2(FakePipeline, plugin.Chronos2Pipeline):
     model_context_length = 8192
     model_prediction_length = 1024
 
-    def predict_quantiles(self, inputs, prediction_length, quantile_levels):
-        self._record(inputs, prediction_length, quantile_levels)
+    def predict_quantiles(self, inputs, prediction_length, quantile_levels, **kwargs):
+        self._record(inputs, prediction_length, quantile_levels, kwargs)
         matrices = []
         for item in inputs:
             target = item["target"] if isinstance(item, dict) else item
@@ -325,6 +355,71 @@ class FakeChronos2(FakePipeline, plugin.Chronos2Pipeline):
                 flat_forecast(target, prediction_length, quantile_levels, False).unsqueeze(0)
             )
         return matrices, [matrix[..., 0] for matrix in matrices]
+
+
+Spec = namedtuple("Spec", "model_id")
+
+
+class FakeEncoder:
+    """Chronos3TextEncoder without Qwen3: records each load and whether the load lock was held."""
+
+    def __init__(self, spec=Spec("Qwen/Qwen3-Embedding-0.6B"), error=None):
+        self.spec, self.error, self.loads = spec, error, []
+        self.unloaded = False
+
+    def _load(self):
+        self.loads.append(plugin._shared_state().load_lock.locked())
+        if self.error:
+            raise self.error
+        return None, SimpleNamespace(parameters=lambda: [torch.zeros(1)])
+
+    def unload(self):
+        self.unloaded = True
+
+
+class FakeChronos3(FakePipeline, plugin.Chronos3Pipeline):
+    """A Chronos-3 pipeline without weights."""
+
+    quantiles = [0.001, 0.005, *[round(i / 100, 2) for i in range(1, 100)], 0.995, 0.999]
+    model_context_length = 32768
+    model_prediction_length = 1024
+    predict_quantiles = FakeChronos2.predict_quantiles
+
+    def __init__(self, **attributes):
+        super().__init__(**attributes)
+        self.text_encoder = FakeEncoder()
+        self.model.text_config = SimpleNamespace(text_version=1)
+        self.noted_calls: list = []
+
+    def predict_df(self, df, *, prediction_length, quantile_levels, freq, text, cross_learning):
+        """Each item flat at its last observed value, each quantile 2 * (q - 0.5) from it.
+
+        The texts are checked against the df's last rows by the library, as predict_df does.
+        """
+        ends = df.groupby("item_id", sort=True)["timestamp"].max()
+        text.check_window(freq=freq, prediction_length=prediction_length, item_ids=ends.index.to_numpy(),
+                          cutoffs=ends.to_numpy())
+        self.noted_calls.append(
+            SimpleNamespace(
+                df=df,
+                text=text,
+                freq=freq,
+                length=prediction_length,
+                cross_learning=cross_learning,
+                locked=(
+                    plugin._inference_lock(self).locked(),
+                    plugin._inference_lock(self.text_encoder).locked(),
+                ),
+            )
+        )
+        rows = []
+        for item_id, item in df.groupby("item_id", sort=True):
+            last = float(item["target"].dropna().iloc[-1])
+            row = [last + 2 * (q - 0.5) for q in quantile_levels]
+            quantiles = dict(zip(map(str, quantile_levels), row[::-1] if self.crossing else row))
+            steps = pd.date_range(item["timestamp"].iloc[-1], periods=prediction_length + 1, freq=freq)[1:]
+            rows += [{"item_id": item_id, "timestamp": moment, **quantiles} for moment in steps]
+        return pd.DataFrame(rows)
 
 
 class Hub:
@@ -1896,7 +1991,8 @@ def test_state_created_without_last_used_is_completed():
     state.load_lock, state.pipelines, state.inference_locks = None, {}, {}
     sys.modules[plugin._STATE_MODULE] = state
 
-    assert plugin._shared_state().last_used == {}
+    shared = plugin._shared_state()
+    assert shared.last_used == {} and shared.text_encoders == {}
 
 
 def test_a_failed_load_is_model_unavailable_and_not_remembered(hub):
@@ -1970,14 +2066,29 @@ def test_a_query_loads_the_model_only_when_a_series_has_enough_rows(hub):
 # ---------------------------------------------------------------------------
 
 
-def test_covariates_need_a_chronos2_model(hub):
+def test_chronos3_forecasts_each_series_on_its_own(hub):
+    hub.pipeline = FakeChronos3()
+
+    answered(forecast(FakeLocal(history(host="a") + history(host="b")), group_by=["host"]))
+
+    assert hub.pipeline.calls[0].kwargs == {"cross_learning": False}
+
+
+def test_other_models_get_no_cross_learning_argument(hub):
+    answered(forecast(FakeLocal(history())))
+
+    assert hub.pipeline.calls[0].kwargs == {}
+
+
+def test_covariates_need_a_chronos2_or_chronos3_model(hub):
     message = refused(forecast(FakeLocal(history()), covariate_fields=["temp"]))
 
-    assert "requires a Chronos-2 model" in message
+    assert "requires a Chronos-2 or Chronos-3 model" in message
 
 
-def test_covariates_reach_chronos2_beside_the_target(hub):
-    hub.pipeline = FakeChronos2()
+@pytest.mark.parametrize("pipeline_class", [FakeChronos2, FakeChronos3])
+def test_covariates_reach_the_model_beside_the_target(hub, pipeline_class):
+    hub.pipeline = pipeline_class()
     rows = [{**row, "temp": row["usage"] * 2} for row in history(12)]
     local = FakeLocal(rows)
 
@@ -2703,7 +2814,7 @@ def test_metadata_names_only_keys_the_plugin_takes():
     assert scheduled == {*plugin.SCHEDULED_NAMES, "config_file_path"}
     http_args = {entry["name"] for entry in meta["http_args_config"]}
     assert http_args == {*plugin.SETTING_NAMES, "config_file_path"}
-    assert {entry["name"] for entry in meta["http_body_config"]} == set(plugin.SETTING_NAMES)
+    assert {entry["name"] for entry in meta["http_body_config"]} == {*plugin.SETTING_NAMES, "notes"}
 
 
 def test_toml_templates_set_only_keys_the_plugin_takes():
@@ -2728,6 +2839,12 @@ def test_manifest_matches_the_plugin():
         assert param["name"] not in plugin.CONTRACT_KEYS
     param_defaults = {param["name"]: param.get("default") for param in manifest["advanced_params"]}
     assert param_defaults["history_end"] == "latest"
+    assert {"notes_table", "notes_database"} <= set(param_defaults)
+    chronos3 = {model["id"]: model for model in manifest["models"] if "chronos-3" in model["id"]}
+    assert set(chronos3) == {"amazon/chronos-3-tiny", "amazon/chronos-3-mini", "amazon/chronos-3-small"}
+    for model in chronos3.values():
+        assert (model["max_history_points"], model["max_horizon_steps"]) == (32768, 1024)
+        assert model["levels"] == [0.5, 0.8, 0.9, 0.95, 0.99]
 
 
 def test_the_manifest_ships_and_the_tests_do_not():
@@ -2737,3 +2854,968 @@ def test_the_manifest_ships_and_the_tests_do_not():
     assert "*.py" in plugin_table["exclude"]
     assert "!chronos_forecasting.py" in plugin_table["exclude"]
     assert f"!{Path(__file__).name}" not in plugin_table["exclude"]
+
+
+def test_the_package_hint_names_the_requirements():
+    requirements = tuple((PLUGIN_DIR / "requirements.txt").read_text().split())
+
+    assert plugin.REQUIRED_PACKAGES == requirements
+
+
+@pytest.mark.parametrize("installed, hint", [
+    ("2.3.2", 'install "chronos-forecasting>=3.0.0,<4" "torch>=2.7,<3" "influxdata-plugin-utils>=0.5.0,<1" '
+              "and restart InfluxDB"),
+    ("3.0.0", "chronos-forecasting 3.0.0 is installed: restart InfluxDB "
+              "if packages were installed or upgraded while it was running"),
+])
+def test_runs_on_chronos_2_log_and_return_what_to_do(monkeypatch, installed, hint):
+    chronos_2 = types.ModuleType("chronos")
+    chronos_2.__path__ = []
+    monkeypatch.setitem(sys.modules, "chronos", chronos_2)
+    for name in [name for name in sys.modules if name.startswith("chronos.")]:
+        monkeypatch.delitem(sys.modules, name)
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: installed)
+    spec = importlib.util.spec_from_file_location("chronos_forecasting_on_2x", PLUGIN_DIR / "chronos_forecasting.py")
+    on_chronos_2 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(on_chronos_2)
+    local = FakeLocal()
+    message = f"ModuleNotFoundError: No module named 'chronos.chronos3'; {hint}"
+
+    answer = on_chronos_2.process_request(local, {}, {}, b"{}", {})
+    on_chronos_2.process_scheduled_call(local, datetime.now(timezone.utc), {})
+
+    assert answer == ({"status": "error", "code": "internal", "message": message}, 500)
+    assert [text.split("] ", 1)[1] for text in local.messages("error")] == [f"internal: {message}"] * 2
+
+
+# ---------------------------------------------------------------------------
+# Notes: parsing
+# ---------------------------------------------------------------------------
+
+
+def note(**fields) -> dict:
+    """A valid body note: a temporary shift down to 0 on web-1, overridden by fields; None removes one."""
+    base = {"time": "2027-01-15T02:00:00Z", "end_time": "2027-01-15T06:00:00Z",
+            "kind": "shift", "direction": "down", "value": 0, "host": "web-1"}
+    return {key: value for key, value in {**base, **fields}.items() if value is not None}
+
+
+@pytest.mark.parametrize("fields", [
+    {},
+    {"end_time": None, "value": None, "change_pct": 40, "direction": "up"},
+    {"exact": True, "ramp_up": "30min", "ramp_down": "1h", "shape": "curve"},
+    {"kind": "anomaly", "value": None},
+    {"kind": "spike", "end_time": None, "value": None, "change_pct": 200, "ramp_down": "1h", "shape": "linear"},
+    {"kind": "spike", "end_time": None, "value": None, "change_pct": 30, "every": "6h",
+     "until": "2027-02-01T00:00:00Z", "shape": "tent"},
+    {"kind": "limit", "end_time": None, "value": 450, "direction": "up"},
+    {"kind": "limit", "value": 450, "every": "1d"},
+    {"kind": "limit", "time": None, "end_time": None, "value": 450, "direction": "up"},
+    {"kind": "trend", "change_pct": 30, "value": None, "shape": "easing"},
+    {"kind": "target", "end_time": None, "value": 300},
+    {"kind": "noise", "value": None, "factor": 3},
+    {"kind": "cycle", "value": None, "end_time": "2027-01-15T03:00:00Z", "every": "1d"},
+])
+def test_valid_notes_parse(fields):
+    parsed = plugin._parse_note(note(**fields), "body")
+
+    assert parsed.tags == (("host", "web-1"),)
+    assert parsed.active
+
+
+@pytest.mark.parametrize("fields, fragment", [
+    ({"kind": "outage"}, "kind"),
+    ({"direction": "sideways"}, "direction"),
+    ({"direction": None}, "direction"),
+    ({"time": None}, "time"),
+    ({"value": None}, "value or change_pct"),
+    ({"change_pct": 10}, "value or change_pct"),
+    ({"value": None, "change_pct": 0}, "change_pct"),
+    ({"value": None, "change_pct": 10, "exact": True}, "exact"),
+    ({"kind": "noise", "value": None, "factor": 1}, "factor"),
+    ({"kind": "noise", "factor": 2}, "value"),
+    ({"ramp_up": "soon"}, "ramp_up"),
+    ({"end_time": "2027-01-15T02:00:00Z"}, "end_time"),
+    ({"every": "2h"}, "every"),
+    ({"kind": "spike", "end_time": None, "shape": "bell"}, "shape"),
+    ({"shape": "steady"}, "shape"),
+    ({"value": "zero"}, "value"),
+    ({"exact": "yes"}, "exact"),
+    ({"host": True}, "host"),
+    ({"time": 1_800_000_000_000_000_000}, "time"),
+    ({"kind": "cycle", "value": None, "every": "1d", "end_time": "2027-01-15T14:00:00Z"}, "half"),
+    ({"end_time": None, "value": None, "change_pct": 40, "direction": "up", "ramp_down": "1h"}, "ramp_down"),
+    ({"kind": "spike", "end_time": None, "every": "6h", "ramp_down": "1h"}, "ramp_down"),
+    ({"kind": "limit", "time": None, "every": "1d"}, "^time: required with every"),
+])
+def test_invalid_note_is_refused(fields, fragment):
+    with pytest.raises(plugin.NoteInvalid, match=fragment):
+        plugin._parse_note(note(**fields), "body")
+
+
+@pytest.mark.parametrize("text, ns", [
+    ("2027-01-15T02:00:00.123Z", 1_799_978_400_123_000_000),
+    ("2027-01-15T02:00:00.123456789Z", 1_799_978_400_123_456_789),
+    ("2027-01-15T05:00:00.123+03:00", 1_799_978_400_123_000_000),
+    ("2027-01-15T02:00:00", 1_799_978_400_000_000_000),
+])
+def test_note_times_are_exact_to_the_nanosecond(text, ns):
+    body = plugin._parse_note(note(time=text), "body")
+    table = plugin._parse_note(note(time=ns), "table")
+
+    assert body.time_ns == ns
+    assert body.key == table.key
+
+
+def test_only_a_limit_may_have_no_time():
+    standing = plugin._parse_note(note(kind="limit", time=None, end_time=None, value=450, direction="up"), "body")
+
+    assert standing.time_ns is None
+    assert standing.label()["time"] is None
+
+
+def test_cancelled_note_needs_only_its_key():
+    parsed = plugin._parse_note({"time": "2027-01-15T02:00:00Z", "kind": "shift",
+                                 "direction": "down", "host": "web-1", "active": False}, "body")
+
+    assert not parsed.active
+    assert parsed.key == plugin._parse_note(note(), "body").key
+
+
+def test_note_times_take_offsets_and_table_integers():
+    with_offset = plugin._parse_note(note(time="2027-01-15T05:00:00+03:00"), "body")
+    table_row = plugin._parse_note(note(time=with_offset.time_ns, end_time=with_offset.end_ns), "table")
+
+    assert with_offset.time_ns == plugin._parse_note(note(), "body").time_ns
+    assert table_row.end_ns == with_offset.end_ns
+
+
+def test_notes_database_needs_source_database():
+    local = FakeLocal(history())
+
+    message = refused(forecast(local, notes_table="forecast_notes", notes_database="shared"))
+
+    assert "source_database" in message
+    assert local.queries == []
+
+
+def test_notes_come_only_in_the_body():
+    local = FakeLocal(history())
+
+    assert "notes" in refused(plugin.process_request(local, {"notes": "[]"}, {}, json.dumps(REQUEST).encode()))
+    message = refused(forecast(local, notes=[note(direction="sideways")]))
+    assert message.startswith("notes[0]: direction")
+    assert local.queries == []
+
+
+def test_body_notes_with_one_key_twice_are_refused():
+    assert "twice" in refused(forecast(FakeLocal(history()), notes=[note(), note(value=5)]))
+
+
+def test_body_notes_past_the_cap_are_refused_before_any_query():
+    notes = [note(host=f"web-{i}") for i in range(plugin.MAX_BODY_NOTES + 1)]
+    local = FakeLocal(history())
+
+    assert len(plugin._body_notes(notes[:-1])) == plugin.MAX_BODY_NOTES
+    assert refused(forecast(local, notes=notes)) == "notes: 101 notes, more than the 100 a request may carry"
+    assert local.queries == []
+
+
+@pytest.mark.parametrize("keys, clashes", [
+    ({"notes_table": "forecast_notes"}, True),
+    ({"notes": [note()]}, True),
+    ({}, False),
+])
+def test_series_tag_named_notes_clashes_only_with_notes_on(keys, clashes):
+    local = FakeLocal(history(notes="a"), schema={**SCHEMA, "notes": TAG})
+    response = forecast(local, group_by=["notes"], write_results=True, **keys)
+
+    if clashes:
+        assert "clashes" in refused(response)
+    else:
+        answered(response)
+
+
+# ---------------------------------------------------------------------------
+# Notes: table
+# ---------------------------------------------------------------------------
+
+
+def make_request(**cfg) -> "plugin.ForecastRequest":
+    config = plugin.load_config({**REQUEST, **cfg}, validators=plugin.SETTING_VALIDATORS)
+    return plugin._resolve(config, scheduled=False)
+
+
+def table_note(**fields) -> dict:
+    """A notes-table row: the body note with an integer nanosecond time."""
+    raw = note(**fields)
+    raw["time"] = plugin._exact_time_ns(raw["time"])
+    return raw
+
+
+def test_table_notes_are_read_from_the_notes_database():
+    local = FakeLocal(history(), notes=[table_note()])
+    req = make_request(notes_table="forecast_notes", notes_database="shared", source_database="db1")
+
+    read = plugin._read_table_notes(local, req, NOW)
+
+    assert [n.kind for n in read.notes] == ["shift"]
+    query = local.sent('FROM "forecast_notes"')[0]
+    assert query.database == "shared"
+    assert "source_measurement" not in query.sql
+
+
+def test_missing_notes_table_gives_a_warning_and_no_notes():
+    read = plugin._read_table_notes(FakeLocal(history()), make_request(notes_table="nope"), NOW)
+
+    assert read.notes == [] and "nope" in read.warnings[0]
+
+
+def test_table_with_a_wrongly_typed_column_skips_its_rows():
+    rows = [table_note(value="zero"), table_note(time="2027-01-15T03:00:00Z", value="0")]
+    local = FakeLocal(history(), notes=rows, notes_schema={"value": "Utf8"})
+
+    read = plugin._read_table_notes(local, make_request(notes_table="forecast_notes"), NOW)
+
+    assert read.notes == []
+    assert [reason.split(":")[0] for _, reason in read.invalid] == ["value", "value"]
+
+
+@pytest.mark.parametrize("host_type, tags", [(TAG, (("host", "web-1"),)), ("Utf8", ())])
+def test_only_tag_columns_scope_a_table_note(host_type, tags):
+    local = FakeLocal(history(), notes=[table_note()], notes_schema={"host": host_type})
+
+    read = plugin._read_table_notes(local, make_request(notes_table="forecast_notes"), NOW)
+
+    assert [n.tags for n in read.notes] == [tags]
+    assert read.invalid == [] and read.warnings == []
+
+
+@pytest.mark.parametrize("failing, settings, where", [
+    ("information_schema", {"notes_database": "shared", "source_database": "db1"}, "database 'shared'"),
+    ('FROM "forecast_notes"', {}, "the trigger's database"),
+])
+def test_unreadable_notes_table_warning_names_its_database(failing, settings, where):
+    local = FakeLocal(history(), notes=[table_note()], fail={failing: RuntimeError("boom")})
+
+    read = plugin._read_table_notes(local, make_request(notes_table="forecast_notes", **settings), NOW)
+
+    assert read.notes == []
+    assert read.warnings == [f"cannot read notes table 'forecast_notes' in {where}: RuntimeError"]
+
+
+def test_table_rows_are_read_up_to_the_span_end_and_cancelled_ones_are_not():
+    rows = [table_note(), table_note(time="2027-01-15T03:00:00Z", active=False), table_note(time="2027-01-16T03:00:00Z")]
+    local = FakeLocal(history(), notes=rows)
+
+    read = plugin._read_table_notes(local, make_request(notes_table="forecast_notes"), plugin._exact_time_ns("2027-01-15T12:00:00Z"))
+
+    assert [n.time_ns for n in read.notes] == [plugin._exact_time_ns("2027-01-15T02:00:00Z")]
+    assert read.invalid == [] and read.warnings == []
+
+
+@pytest.mark.parametrize("note_fields, series_tags, settings, applies", [
+    ({}, {"host": "web-1"}, {}, True),
+    ({"host": None}, {"host": "web-2"}, {}, True),
+    ({}, {"host": "web-2"}, {}, False),
+    ({}, {}, {}, False),                                     # the series has no host tag
+    ({"region": "eu"}, {"host": "web-1"}, {}, False),
+    ({"source_measurement": "mem"}, {"host": "web-1"}, {}, False),
+    ({"field": "temp"}, {"host": "web-1"}, {}, False),
+    ({"source_database": "db1"}, {"host": "web-1"}, {"source_database": "db1"}, True),
+    ({"source_database": "db2"}, {"host": "web-1"}, {"source_database": "db1"}, False),
+])
+def test_note_matching(note_fields, series_tags, settings, applies):
+    series = plugin.Series(field="usage", tags=series_tags)
+    req = make_request(notes_table="forecast_notes", **settings)
+
+    assert plugin._matches(plugin._parse_note(note(**note_fields), "body"), series, "cpu", req) is applies
+
+
+def test_note_naming_a_database_needs_the_source_database_setting():
+    req = make_request(notes_table="forecast_notes")
+
+    assert plugin._needs_database(plugin._parse_note(note(source_database="db1"), "body"), req)
+
+
+@pytest.mark.parametrize("body, kept", [
+    ([note(value=5)], [("down", 5.0)]),                                   # same key: replaced
+    ([note(active=False, value=None)], []),                               # cancelled for this request
+    ([note(direction="up", value=50)], [("down", 0.0), ("up", 50.0)]),    # another key: added
+    ([note(time="2027-01-16T02:00:00Z", active=False, value=None)], [("down", 0.0)]),  # cancels nothing
+])
+def test_body_notes_overlay_the_table(body, kept):
+    table = [plugin._parse_note(table_note(), "table")]
+
+    merged = plugin._overlay(table, [plugin._parse_note(raw, "body") for raw in body])
+
+    assert sorted((n.direction, n.value) for n in merged) == kept
+
+
+def test_cancelling_a_note_the_table_lacks_changes_nothing():
+    cancel = plugin._parse_note(note(active=False, value=None), "body")
+
+    assert plugin._overlay([], [cancel]) == []
+
+
+# ---------------------------------------------------------------------------
+# Notes: sentences
+# ---------------------------------------------------------------------------
+
+
+STEP = 15 * MINUTE
+# recent and last 100, range 40: a swing, then a flat stretch, with one gap
+NOTE_HISTORY = [100 + 20 * math.sin(i / 3) for i in range(84)] + [100.0] * 12
+NOTE_HISTORY[40] = math.nan
+
+
+def note_ctx(values=NOTE_HISTORY, horizon=48):
+    times = [NOW - (len(values) - i) * STEP for i in range(len(values))]
+    return plugin._series_context(values, times, STEP, horizon)
+
+
+def at(step: int, extra_ns: int = 0) -> str:
+    return plugin._iso(NOW + step * STEP + extra_ns)
+
+
+def statement(ctx=None, **fields):
+    raw = {key: value for key, value in fields.items() if value is not None}
+    return plugin._note_statement(plugin._parse_note(raw, "body"), ctx or note_ctx())
+
+
+def library_reading(result, direction, ctx, anchor=None):
+    """The library's own reading of the same sentence and type, anchored at the given steps.
+
+    The anchor is what a translator would give: the statement's episodes by default; for a
+    recurrence or a spike train only its next window, for a bound over the whole window (0, H - 1).
+    """
+    from chronos.chronos3.text import _prompt, _reply
+    times = [datetime.fromtimestamp((ctx.t0_ns + k * STEP) / 1e9, timezone.utc).replace(tzinfo=None)
+             for k in range(-len(ctx.values), ctx.horizon)]
+    request = _prompt._TranslationRequest("x", {}, times, ctx.horizon, ["v"], {"v": ctx.values}, {})
+    steps = anchor or result.episodes
+    reply = {"per_variate": [{"variate": "v", "statements": [{
+        "sentence": result.sentence, "type": result.type, "direction": direction, "source": "text",
+        "confidence": "high",
+        "anchor": {"kind": "multi" if len(steps) > 1 else "span", "period_steps": result.period_steps,
+                   "episodes": [{"start_step": a, "end_step": b, "start_date": None, "end_date": None}
+                                for a, b in steps],
+                   "phase_marks": [{"step": low, "level": "trough"} for low in result.lows]}}]}]}
+    (read,) = _reply.read_reply(reply, request, _prompt.load_prompts(1))
+    return read
+
+
+def assert_read_alike(result, read):
+    assert (result.type, result.episodes, result.floor, result.ceiling, result.period_steps, result.lows) == (
+        read.type, read.episodes, read.floor, read.ceiling, read.period_steps, read.lows)
+    assert result.value_hints == pytest.approx(read.value_hints)
+
+
+ONE_OFF = [
+    ({"time": at(8), "end_time": at(24), "kind": "shift", "direction": "up", "change_pct": 50},
+     "a temporary positive level shift, occurring at 8 steps into the forecast window, returning to the "
+     "previous baseline 24 steps into the forecast window, with a height about 50% of its recent level."),
+    ({"time": at(8), "end_time": at(24), "kind": "shift", "direction": "down", "value": 0, "exact": True,
+      "ramp_down": "1h"},
+     "a temporary negative level shift, occurring at 8 steps into the forecast window, returning to the "
+     "previous baseline 24 steps into the forecast window, coming back steadily over 4 steps, with values "
+     "at exactly 0 while it lasts."),
+    ({"time": at(4), "kind": "shift", "direction": "up", "value": 150, "ramp_up": "30min", "shape": "curve"},
+     "a lasting positive level shift, occurring at 4 steps into the forecast window, easing into the new "
+     "level over 2 steps, settling at a new baseline going forward, taking the series to around 150."),
+    ({"time": at(-20), "end_time": at(-10), "kind": "shift", "direction": "down", "value": 60},
+     "a temporary negative level shift, occurring at 20 steps before the forecast window, returning to the "
+     "previous baseline 10 steps before the forecast window, with a height about 25.6611, and is not expected to recur."),
+    ({"time": at(10), "kind": "spike", "direction": "up", "change_pct": 200, "ramp_down": "1h", "shape": "linear"},
+     "a one-off positive shock, at 10 steps into the forecast window, decaying linearly over 4 steps, "
+     "with a peak height around 200% of its recent level."),
+    ({"time": at(5), "kind": "spike", "direction": "down", "value": 20},
+     "a one-off negative shock, at 5 steps into the forecast window, a one-step impulse, with its extreme at about 20."),
+    ({"time": at(0), "end_time": at(48), "kind": "trend", "direction": "up", "change_pct": 30, "shape": "accelerating"},
+     "a rising drift in the mean, starting 0 steps into the forecast window, at an accelerating rate, ending "
+     "about 30% of its recent level above its start after 48 steps, ending around 48 steps into the forecast window."),
+    ({"time": at(-8), "end_time": at(16), "kind": "trend", "direction": "down", "value": 80},
+     "a falling drift in the mean, beginning 8 steps before the forecast window, at a steady rate, arriving "
+     "at about 80 by its end, ending around 16 steps into the forecast window."),
+    ({"time": at(30), "kind": "target", "direction": "up", "value": 130},
+     "the series is expected to sit about 130, reaching it around 30 steps into the forecast window."),
+    ({"time": at(4), "end_time": at(20), "kind": "noise", "direction": "up", "factor": 3},
+     "the series enters a noisier stretch, starting 4 steps into the forecast window, with volatility roughly "
+     "3x the baseline, returning to baseline volatility 20 steps into the forecast window."),
+    ({"time": at(4), "kind": "noise", "direction": "down", "factor": 2},
+     "volatility steps to a calmer level and holds, starting 4 steps into the forecast window, with "
+     "volatility roughly 0.5x the baseline."),
+]
+
+
+@pytest.mark.parametrize("fields, sentence", ONE_OFF)
+def test_one_off_note_statement_matches_the_library_reading(fields, sentence):
+    ctx = note_ctx()
+    result = statement(ctx, **fields)
+
+    assert result.sentence == sentence
+    assert_read_alike(result, library_reading(result, fields["direction"], ctx))
+
+
+def test_anomaly_size_comes_from_the_data():
+    values = [100.0] * 96
+    values[50:60] = [150.0] * 10
+
+    result = statement(note_ctx(values), time=at(-46), end_time=at(-36), kind="anomaly", direction="up")
+
+    assert result.sentence == (
+        "a temporary positive level shift, occurring at 46 steps before the forecast window, returning to the "
+        "previous baseline 36 steps before the forecast window, with a height about 50% of its recent level, "
+        "and is not expected to recur.")
+    assert result.value_hints == ()
+
+
+def test_note_times_snap_to_the_grid():
+    result = statement(time=at(8, 7 * MINUTE), end_time=at(24, MINUTE), kind="shift", direction="up", change_pct=50)
+
+    assert result.episodes == ((8, 24),)
+
+
+@pytest.mark.parametrize("values, fields, sentence", [
+    # an outage under way: its height comes from the level before it, not from the zeros since
+    ([100.0] * 88 + [0.0] * 8, {"time": at(-8), "end_time": at(8), "kind": "shift", "direction": "down", "value": 0},
+     "a temporary negative level shift, occurring at 8 steps before the forecast window, returning to the "
+     "previous baseline 8 steps into the forecast window, with a height about 100."),
+    # a past lasting shift the series has since gone beyond
+    ([100.0] * 76 + [152.0] * 20, {"time": at(-20), "kind": "shift", "direction": "up", "value": 150},
+     "a lasting positive level shift, occurring at 20 steps before the forecast window, settling at a new "
+     "baseline going forward, taking the series to around 150."),
+])
+def test_event_begun_in_the_history_is_measured_from_the_level_before_it(values, fields, sentence):
+    assert statement(note_ctx(values), **fields).sentence == sentence
+
+
+@pytest.mark.parametrize("x, text", [
+    (1e-7, "0.0000001"), (123456789, "123457000"), (0.5, "0.5"), (100, "100"), (-0.25, "-0.25"),
+])
+def test_figures_are_positional_with_six_significant_digits(x, text):
+    assert plugin._figure(x) == text
+
+
+def test_value_hint_is_the_number_the_sentence_writes():
+    ctx = note_ctx()
+    result = statement(ctx, time=at(5), kind="spike", direction="down", value=20.1234567)
+
+    assert result.value_hints == (20.1235,)
+    assert_read_alike(result, library_reading(result, "down", ctx))
+
+
+FLAT = [100.0] * 96
+ZERO = [0.0] * 96
+
+
+@pytest.mark.parametrize("values, fields, error, fragment", [
+    (NOTE_HISTORY, {"kind": "shift", "direction": "up", "value": 90}, plugin.NoteInvalid, "direction"),
+    (NOTE_HISTORY, {"kind": "shift", "direction": "up", "value": 100.5}, plugin.NoteSkipped, "recent level"),
+    (ZERO, {"kind": "spike", "direction": "up", "change_pct": 50, "end_time": None}, plugin.NoteSkipped, "recent level is 0"),
+    (NOTE_HISTORY, {"kind": "anomaly", "time": at(2), "end_time": at(6)}, plugin.NoteSkipped, "history"),
+    (FLAT[:40] + [80.0] * 10 + FLAT[50:], {"kind": "anomaly", "direction": "up", "time": at(-56), "end_time": at(-46)},
+     plugin.NoteInvalid, "data"),
+    (NOTE_HISTORY, {"kind": "target", "direction": "up", "value": 130, "time": at(-10), "end_time": None}, plugin.NoteSkipped, "before the forecast"),
+    (NOTE_HISTORY, {"kind": "shift", "direction": "up", "value": 150, "time": at(60), "end_time": at(70)}, plugin.NoteSkipped, "outside"),
+    (NOTE_HISTORY, {"kind": "shift", "direction": "up", "value": 150, "ramp_up": "200h"}, plugin.NoteSkipped, "512"),
+    (NOTE_HISTORY, {"kind": "trend", "direction": "down", "value": 80, "time": at(-20), "end_time": at(-4)}, plugin.NoteSkipped, "ended"),
+    # ended before the forecast, though the level is on the other side of the value
+    ([79.0] * 96, {"kind": "trend", "direction": "down", "value": 80, "time": at(-20), "end_time": at(-4)}, plugin.NoteSkipped, "ended"),
+    (NOTE_HISTORY, {"kind": "shift", "direction": "up", "value": 150, "time": at(-100), "end_time": None}, plugin.NoteSkipped, "no level before"),
+    (FLAT, {"kind": "anomaly", "direction": "up", "time": at(-56), "end_time": at(-46)}, plugin.NoteSkipped, "about the level"),
+])
+def test_note_refused_by_the_data(values, fields, error, fragment):
+    base = {"time": at(8), "end_time": at(24), "direction": "down"}
+    with pytest.raises(error, match=fragment):
+        statement(note_ctx(values), **{**base, **fields})
+
+
+def edge(ctx, side: str, share: float) -> float:
+    """A level share of the context range beyond its maximum (up) or minimum (down)."""
+    f = ctx.frame
+    return f["max"] + share * f["range"] if side == "up" else f["min"] - share * f["range"]
+
+
+REPEATED = [
+    ({"time": at(-2), "kind": "spike", "direction": "up", "change_pct": 30, "every": "2h",
+      "until": at(40), "shape": "tent"},
+     "a regular positive series of spikes, tent-shaped, with a spike 6 steps into the forecast window, reaching "
+     "roughly 30% of its recent level in height, with a spike every 8 steps, with none from 46 steps into the "
+     "forecast window on.", ((6, 6),)),
+    ({"time": at(3), "end_time": at(5), "kind": "shift", "direction": "down", "value": 70, "every": "3h"},
+     "a recurring downward level shift, for 2 steps every 12 steps, the first from 3 steps into the forecast "
+     "window, with a height about 30.", ((3, 4),)),
+    ({"time": at(-30), "end_time": at(-26), "kind": "limit", "direction": "up", "value": 110, "every": "6h"},
+     "a recurring upper limit, for 4 steps every 24 steps, the next from 18 steps into the forecast window, "
+     "at a level about 110.", ((18, 21),)),
+    # a window in force at step 0: no value hint, as for any event begun before the forecast
+    ({"time": at(-2), "end_time": at(2), "kind": "shift", "direction": "down", "value": 70, "every": "3h"},
+     "a recurring downward level shift, for 4 steps every 12 steps, the next from 10 steps into the forecast "
+     "window, with a height about 30.", ((-2, 1), (10, 13))),
+    # ... that is the last one before until
+    ({"time": at(-2), "end_time": at(2), "kind": "limit", "direction": "up", "value": 110, "every": "3h",
+      "until": at(5)},
+     "a recurring upper limit, for 4 steps every 12 steps, the last one from 2 steps before the forecast window, "
+     "at a level about 110, with none from 10 steps into the forecast window on.", ((-2, 1),)),
+    # ... that began before the history, with the next one past the horizon
+    ({"time": at(-100), "end_time": at(10), "kind": "limit", "direction": "up", "value": 110, "every": "1w"},
+     "a recurring upper limit, for 110 steps every 672 steps, the next from 572 steps into the forecast window, "
+     "at a level about 110.", ((-96, 9),)),
+    ({"time": at(-100), "kind": "limit", "direction": "up", "value": 110},
+     "a hard ceiling caps future values inside the observed range, at a level about 110.", ((0, 47),)),
+    ({"time": at(6), "end_time": at(20), "kind": "limit", "direction": "down", "value": 90},
+     "a temporary floor props the values up, starting 6 steps into the forecast window, lifting 20 steps into "
+     "the forecast window, at a level about 90.", None),
+    ({"time": at(12), "kind": "limit", "direction": "up", "value": 115},
+     "a ceiling caps the values, starting 12 steps into the forecast window, holding through the end of the "
+     "forecast window, at a level about 115.", None),
+    ({"time": at(-3), "kind": "cycle", "direction": "up", "every": "4h"},
+     "a regular cycle, repeating every 16 steps, peaking 13 and 29 steps into the forecast window.", None),
+]
+
+
+@pytest.mark.parametrize("fields, sentence, anchor", REPEATED)
+def test_repeated_and_limit_statements_match_the_library_reading(fields, sentence, anchor):
+    ctx = note_ctx()
+    result = statement(ctx, **fields)
+
+    assert result.sentence == sentence
+    assert_read_alike(result, library_reading(result, fields["direction"], ctx, anchor))
+
+
+SHIFT_EVERY_3H = {"kind": "shift", "direction": "down", "value": 70, "every": "3h"}
+SPIKE_EVERY_2H = {"kind": "spike", "direction": "up", "value": 130, "every": "2h"}
+
+
+# The first occurrence lies before the 96-step history, the latest one in it.
+@pytest.mark.parametrize("first, latest", [
+    # a window in force at step 0
+    ({"time": at(-122), "end_time": at(-118), **SHIFT_EVERY_3H}, {"time": at(-2), "end_time": at(2), **SHIFT_EVERY_3H}),
+    # the next window 2 steps into the forecast
+    ({"time": at(-118), "end_time": at(-114), **SHIFT_EVERY_3H}, {"time": at(-10), "end_time": at(-6), **SHIFT_EVERY_3H}),
+    ({"time": at(-104), **SPIKE_EVERY_2H}, {"time": at(-8), **SPIKE_EVERY_2H}),
+])
+def test_a_recurrence_begun_before_the_history_reads_as_its_latest_occurrence(first, latest):
+    result = statement(**first)
+
+    assert result == statement(**latest)
+    assert "about 30" in result.sentence or "roughly 30 in height" in result.sentence
+
+
+def test_a_recurrence_value_is_measured_outside_its_own_windows():
+    # windows of 8 steps every 12 hold 70 against a level of 100; the last one ends at the forecast start
+    values = [70.0 if (step + 92) % 12 < 8 else 100.0 for step in range(-96, 0)]
+
+    result = statement(note_ctx(values), time=at(-92), end_time=at(-84), kind="shift", direction="down", value=70,
+                       every="3h")
+
+    assert result.sentence == ("a recurring downward level shift, for 8 steps every 12 steps, the next from 4 steps "
+                               "into the forecast window, with a height about 30.")
+
+
+def test_limit_beyond_the_observed_range_is_a_share_of_it():
+    ctx = note_ctx()
+    result = statement(ctx, time=at(-100), kind="limit", direction="up", value=edge(ctx, "up", 0.25))
+
+    assert result.sentence == ("the series is capped above the highest value seen so far, by up to 0.25 of "
+                               "the context range above it.")
+    assert result.ceiling == pytest.approx(edge(ctx, "up", 0.25))
+
+
+def test_cycles_of_one_series_share_one_sentence():
+    ctx = note_ctx()
+    peak = plugin._parse_note({"time": at(-3), "kind": "cycle", "direction": "up", "every": "4h"}, "body")
+    trough = plugin._parse_note({"time": at(-12), "end_time": at(-10), "kind": "cycle", "direction": "down",
+                                 "every": "6h"}, "body")
+
+    applied, skipped = plugin._cycle_statements([peak, trough], ctx)
+
+    sentence = ("several overlapping cycles, with periods of 16 and 24 steps, the 16-step cycle peaking 13 and "
+                "29 steps into the forecast window, the 24-step cycle lowest between 12 and 13 steps into the "
+                "forecast window.")
+    assert [s.sentence for _, s in applied] == [sentence, sentence]
+    assert [(s.period_steps, s.episodes, s.lows) for _, s in applied] == [
+        (16, ((13, 13), (29, 29)), ()), (24, ((12, 13),), (12,))]
+    assert skipped == []
+
+
+def test_cycle_statements_join_a_peak_and_trough_and_keep_three_periods():
+    ctx = note_ctx()
+    marks = [(-3, "up", "4h"), (-11, "down", "4h"), (0, "up", "6h"), (2, "up", "8h"), (1, "up", "9h"), (-7, "up", "4h")]
+    notes = [plugin._parse_note({"time": at(step), "kind": "cycle", "direction": direction, "every": every}, "body")
+             for step, direction, every in marks]
+
+    applied, skipped = plugin._cycle_statements(notes, ctx)
+
+    assert applied[0][1].sentence == (
+        "several overlapping cycles, with periods of 16, 24 and 32 steps, the 16-step cycle peaking 13 and 29 steps "
+        "into the forecast window and lowest 5 and 21 steps into the forecast window, the 24-step cycle peaking 0 "
+        "and 24 steps into the forecast window, the 32-step cycle peaking 2 and 34 steps into the forecast window.")
+    assert [note for note, _ in applied] == notes[:4]
+    # the 16-step peak and trough share one statement; a 4th period and a second 16-step peak are left out
+    assert applied[0][1] is applied[1][1]
+    assert [note for note, _ in skipped] == notes[4:]
+    assert_read_alike(applied[0][1], library_reading(applied[0][1], None, ctx))
+
+
+@pytest.mark.parametrize("fields, sentence, lows", [
+    ({"time": at(-10), "direction": "down"},
+     "a regular cycle, repeating every 64 steps, last at its low 10 steps before the forecast window.", (-10,)),
+    ({"time": at(-12), "end_time": at(-9), "direction": "up"},
+     "a regular cycle, repeating every 64 steps, last at its high between 12 and 10 steps before the forecast "
+     "window.", ()),
+])
+def test_cycle_with_no_mark_in_the_window_states_its_last_one(fields, sentence, lows):
+    ctx = note_ctx()
+    result = statement(ctx, kind="cycle", every="16h", **fields)
+
+    assert (result.sentence, result.lows) == (sentence, lows)
+    assert_read_alike(result, library_reading(result, None, ctx))
+
+
+def test_cycle_span_in_force_at_step_0_is_stated_when_the_next_is_past_the_horizon():
+    ctx = note_ctx(horizon=12)
+    result = statement(ctx, time=at(-3), end_time=at(5), kind="cycle", direction="up", every="6h")
+
+    assert result.sentence == ("a regular cycle, repeating every 24 steps, highest between 3 steps before the "
+                               "forecast window and 4 steps into the forecast window.")
+    assert result.episodes == ((-3, 4),)
+    assert_read_alike(result, library_reading(result, None, ctx))
+
+
+@pytest.mark.parametrize("values, fields, fragment", [
+    (NOTE_HISTORY, {"kind": "limit", "direction": "up", "value": 70, "time": at(-100), "end_time": None}, "below"),
+    # from inside the window too: a ceiling below the history, a floor above it
+    (NOTE_HISTORY, {"kind": "limit", "direction": "up", "value": 10, "time": at(1), "end_time": None},
+     "below the lowest value of the history, 80.0002; write a shift to 10 instead"),
+    (NOTE_HISTORY, {"kind": "limit", "direction": "down", "value": 130, "time": at(5), "end_time": None},
+     "above the highest value of the history, .*; write a shift to 130 instead"),
+    (NOTE_HISTORY, {"kind": "limit", "direction": "up", "value": 1000, "time": at(-100), "end_time": None}, "0.5"),
+    (FLAT, {"kind": "limit", "direction": "up", "value": 150, "time": at(-100), "end_time": None}, "range"),
+    (NOTE_HISTORY, {"kind": "limit", "direction": "down", "value": 90, "time": at(-30), "end_time": at(-20)}, "ended"),
+    (NOTE_HISTORY, {"kind": "shift", "direction": "down", "value": 70, "time": at(-30), "end_time": at(-28),
+                    "every": "3h", "until": at(-1)}, "ends before"),
+    (NOTE_HISTORY, {"kind": "shift", "direction": "down", "value": 70, "every": "20min", "end_time": at(8, 10 * MINUTE)}, "step"),
+    (NOTE_HISTORY, {"kind": "cycle", "direction": "up", "every": "1h", "end_time": None, "value": None}, "10"),
+    (FLAT, {"kind": "cycle", "direction": "up", "every": "4h", "end_time": None, "value": None}, "flat"),
+])
+def test_repeated_or_limit_note_refused_by_the_data(values, fields, fragment):
+    base = {"time": at(8), "end_time": at(9)}
+    with pytest.raises(plugin.NoteSkipped, match=fragment):
+        statement(note_ctx(values), **{**base, **fields})
+
+
+def table(**fields):
+    return plugin._parse_note({k: v for k, v in fields.items() if v is not None}, "table")
+
+
+EXACT = dict(kind="shift", direction="down", exact=True, time=at(8), end_time=at(24))
+# high at steps -30..-26 and -22..-21, low at -25..-23: an up and a down anomaly that both fit the data
+ANOMALIES = [100.0] * 66 + [150.0] * 5 + [50.0] * 3 + [150.0] * 2 + [100.0] * 20
+
+
+@pytest.mark.parametrize("first, second, values", [
+    (dict(EXACT, value=0), dict(EXACT, value=10, time=at(12)), NOTE_HISTORY),
+    (dict(kind="limit", direction="down", value=110, time=at(-100)),
+     dict(kind="limit", direction="up", value=105, time=at(-90)), NOTE_HISTORY),
+    (dict(EXACT, value=120, direction="up"), dict(kind="limit", direction="up", value=110, time=at(-100)), NOTE_HISTORY),
+    (dict(kind="noise", direction="up", factor=3, time=at(4)),
+     dict(kind="noise", direction="down", factor=2, time=at(10)), NOTE_HISTORY),
+    (dict(kind="anomaly", direction="up", time=at(-30), end_time=at(-20)),
+     dict(kind="anomaly", direction="down", time=at(-25), end_time=at(-22)), ANOMALIES),
+    (dict(kind="target", direction="up", value=130, time=at(30)),
+     dict(kind="target", direction="up", value=140, time=at(30, MINUTE)), NOTE_HISTORY),
+])
+def test_contradicting_table_notes_are_both_skipped(first, second, values):
+    result = plugin._series_notes([table(**first), table(**second)], plugin.Series("usage", {}), "cpu",
+                                  make_request(notes_table="forecast_notes"), note_ctx(values))
+
+    assert result.applied == []
+    assert len(result.invalid) == 2
+    assert all("contradicts" in reason for _, reason in result.invalid)
+
+
+@pytest.mark.parametrize("first, second", [
+    (dict(kind="shift", direction="down", change_pct=50, time=at(0), end_time=at(24)), dict(EXACT, value=0)),
+    (dict(EXACT, value=0), dict(EXACT, value=10, time=at(30), end_time=at(40))),
+    # a ceiling over the rest of the window, from after an exact shift in the history
+    (dict(EXACT, value=120, direction="up", time=at(-40), end_time=at(-30)),
+     dict(kind="limit", direction="up", value=110, time=at(-10))),
+])
+def test_overlapping_notes_that_can_both_hold_are_both_applied(first, second):
+    result = plugin._series_notes([table(**first), table(**second)], plugin.Series("usage", {}), "cpu",
+                                  make_request(notes_table="forecast_notes"), note_ctx())
+
+    assert len(result.applied) == 2
+
+
+def test_a_body_note_in_a_contradiction_is_a_bad_request():
+    body = plugin._parse_note({**dict(EXACT, value=10, time=at(12))}, "body")
+
+    with pytest.raises(plugin.ForecastError) as caught:
+        plugin._series_notes([table(**dict(EXACT, value=0)), body], plugin.Series("usage", {}), "cpu",
+                             make_request(notes_table="forecast_notes"), note_ctx())
+    assert caught.value.code == "bad_request" and "contradicts" in caught.value.message
+
+
+def test_peak_and_trough_on_the_same_steps_contradict_and_the_other_cycles_are_restated():
+    notes = [table(kind="cycle", direction=direction, every=every, time=at(-3))
+             for direction, every in [("up", "4h"), ("down", "4h"), ("up", "6h")]]
+
+    result = plugin._series_notes(notes, plugin.Series("usage", {}), "cpu",
+                                  make_request(notes_table="forecast_notes"), note_ctx())
+
+    assert [(n, s.sentence) for n, s in result.applied] == [
+        (notes[2], "a regular cycle, repeating every 24 steps, peaking 21 and 45 steps into the forecast window.")]
+    assert [n for n, _ in result.invalid] == notes[:2]
+    assert all("contradicts" in reason for _, reason in result.invalid)
+
+
+def test_each_note_goes_where_its_source_says():
+    past_horizon = dict(kind="target", direction="up", value=130, time=at(60))
+    notes = [
+        table(kind="shift", direction="up", change_pct=50, time=at(8)),
+        table(kind="shift", direction="up", value=90, time=at(9)),                         # below the recent level
+        table(kind="shift", direction="up", value=100.5, time=at(10)),                     # about the recent level
+        table(**past_horizon),
+        table(kind="anomaly", direction="up", time=at(-200), end_time=at(-150)),           # before the history
+        table(kind="shift", direction="up", change_pct=50, time=at(8), host="web-2"),
+        table(kind="shift", direction="up", change_pct=50, time=at(8), source_database="db1"),
+        plugin._parse_note(past_horizon, "body"),
+    ]
+    series, req = plugin.Series("usage", {"host": "web-1"}), make_request(notes_table="forecast_notes")
+
+    result = plugin._series_notes(notes, series, "cpu", req, note_ctx())
+
+    assert [n for n, _ in result.applied] == notes[:1]
+    assert [(n, reason.split(":")[0]) for n, reason in result.invalid] == [(notes[1], "direction")]
+    assert [(n, reason.split(":")[0]) for n, reason in result.skipped] == [
+        (notes[2], "value"), (notes[7], "outside the history and the forecast")]
+    assert result.unknown_database == 1
+    body = plugin._parse_note(dict(kind="shift", direction="up", value=90, time=at(9)), "body")
+    with pytest.raises(plugin.ForecastError, match=r"^note \{'time': .+\} for usage \{'host': 'web-1'\}: direction"):
+        plugin._series_notes([body], series, "cpu", req, note_ctx())
+
+
+def test_a_series_with_too_little_history_skips_every_note():
+    ctx = note_ctx([math.nan] * 89 + [100.0] * 7)
+    # the body note would be refused by the data: below the recent level
+    body = plugin._parse_note(dict(kind="shift", direction="up", value=50, time=at(8)), "body")
+
+    result = plugin._series_notes([table(**dict(EXACT, value=0)), body], plugin.Series("usage", {}), "cpu",
+                                  make_request(notes_table="forecast_notes"), ctx)
+
+    assert (result.applied, result.invalid) == ([], [])
+    assert [reason for _, reason in result.skipped] == ["too little history: fewer than 8 observed points"] * 2
+
+
+# ---------------------------------------------------------------------------
+# Notes: in a run
+# ---------------------------------------------------------------------------
+
+
+def test_qwen_loads_once_under_the_load_lock_and_is_shared():
+    first, second = FakeChronos3(), FakeChronos3()
+    own = second.text_encoder
+
+    shared = plugin._text_encoder(first, FakeLocal(), "t")
+
+    assert plugin._text_encoder(second, FakeLocal(), "t") is shared
+    assert shared.loads == [True] and own.loads == []
+    assert second.text_encoder is shared
+
+
+def test_qwen_that_fails_to_load_is_model_unavailable():
+    pipeline = FakeChronos3()
+    pipeline.text_encoder = FakeEncoder(error=OSError("offline"))
+
+    with pytest.raises(plugin.ForecastError) as caught:
+        plugin._text_encoder(pipeline, FakeLocal(), "t")
+    assert caught.value.code == "model_unavailable"
+    assert pipeline.text_encoder.unloaded and plugin._shared_state().text_encoders == {}
+
+
+def test_noted_call_builds_one_text_item_per_series():
+    pipeline = FakeChronos3()
+    noted = statement(time=at(8), end_time=at(24), kind="shift", direction="up", change_pct=50)
+    times = [NOW - (20 - i) * STEP for i in range(20)]
+    series = [plugin.Series("usage", {}, times=times, values=[float(i + k) for i in range(20)], step_ns=STEP)
+              for k in range(11)]
+
+    matrices, _ = plugin._predict_noted(pipeline, pipeline.text_encoder, [(s, (noted,)) for s in series],
+                                        48, [0.1, 0.5, 0.9])
+
+    call = pipeline.noted_calls[0]
+    assert call.text.items["000000"].cutoff == pd.Timestamp(times[-1], unit="ns")
+    assert call.text.items["000010"].statements == (noted,)
+    assert (call.freq, call.length, call.cross_learning, call.locked) == ("15min", 48, False, (True, True))
+    assert [matrix[0][1] for matrix in matrices] == [19.0 + k for k in range(11)]  # "000010" sorts after "000002"
+
+
+def test_noted_series_on_another_grid_get_their_own_call_with_their_covariates():
+    pipeline = FakeChronos3()
+    noted = (statement(time=at(8), end_time=at(24), kind="shift", direction="up", change_pct=50),)
+    fine = plugin.Series("usage", {}, times=[NOW - (20 - i) * STEP for i in range(20)], values=[1.0] * 20,
+                         covariates=[("temp", [2.0] * 20), ("load", [None] * 20)], step_ns=STEP)
+    coarse = plugin.Series("usage", {}, times=[NOW - (20 - i) * 2 * STEP for i in range(20)], values=[5.0] * 20,
+                           step_ns=2 * STEP)
+
+    matrices, _ = plugin._predict_noted(pipeline, pipeline.text_encoder, [(fine, noted), (coarse, noted)], 4, [0.5])
+
+    first, second = pipeline.noted_calls
+    assert (first.freq, second.freq) == ("15min", "30min")
+    # in name order, as predict_quantiles stacks them: load, then temp
+    assert first.df["__cov0"].isna().all() and first.df["__cov1"].tolist() == [2.0] * 20
+    assert list(second.df.columns) == ["item_id", "timestamp", "target"]
+    assert list(second.text.items) == ["000001"]
+    assert matrices == [[[1.0]] * 4, [[5.0]] * 4]
+
+
+def noted_local(table_rows, hosts=("web-1",)) -> FakeLocal:
+    """NOTE_HISTORY on the STEP grid for each host, its gap left unwritten, and the forecast_notes table."""
+    rows = [row for host in hosts
+            for row in history(96, step=STEP, end=NOW - STEP, value=NOTE_HISTORY.__getitem__, host=host)
+            if not math.isnan(row["usage"])]
+    return FakeLocal(rows, notes=list(table_rows))
+
+
+def test_table_note_reaches_the_model_the_response_and_the_rows(hub):
+    hub.pipeline = FakeChronos3()
+    local = noted_local([table_note(time=at(8), end_time=at(24), host=None, direction="up", value=None, change_pct=50)])
+
+    body = answered(forecast(local, notes_table="forecast_notes", horizon_steps=48, write_results=True))
+
+    call = hub.pipeline.noted_calls[0]
+    assert call.text.items["000000"].statements[0].sentence.startswith("a temporary positive level shift")
+    assert body["results"][0]["notes"] == {"applied": [{"time": at(8), "kind": "shift", "direction": "up"}], "skipped": []}
+    assert {row.fields["notes"] for row in local.written} == {1}
+
+
+def test_series_without_notes_keep_the_plain_call(hub):
+    hub.pipeline = FakeChronos3()
+    local = noted_local([table_note(host="a", time=at(8), end_time=at(24), direction="up", value=None, change_pct=50)],
+                        hosts=("a", "b"))
+
+    body = answered(forecast(local, notes_table="forecast_notes", group_by=["host"], horizon_steps=48))
+
+    assert len(hub.pipeline.calls) == 1 and len(hub.pipeline.calls[0].inputs) == 1
+    assert [r["notes"]["applied"] != [] for r in body["results"]] == [True, False]
+
+
+WITHOUT_TEXT = [
+    (FakePipeline, {"horizon_steps": 48}, "Chronos-3"),
+    (FakeChronos3, {"horizon_steps": 1025, "max_forecast_points": 2000}, "1024"),
+]
+
+
+@pytest.mark.parametrize("pipeline, keys, fragment", WITHOUT_TEXT)
+def test_table_notes_without_text_support_are_dropped_with_a_warning(pipeline, keys, fragment, hub):
+    hub.pipeline = pipeline()
+    local = noted_local([table_note(time=at(8), end_time=at(24), host=None)])
+
+    body = answered(forecast(local, notes_table="forecast_notes", **keys))
+
+    assert fragment in body["notes_warnings"][0]
+    assert body["results"][0]["notes"] == {"applied": [], "skipped": []}
+    assert not local.sent('FROM "forecast_notes"')
+
+
+@pytest.mark.parametrize("pipeline, keys, fragment", WITHOUT_TEXT)
+def test_body_notes_without_text_support_are_a_bad_request(pipeline, keys, fragment, hub):
+    hub.pipeline = pipeline()
+
+    message = refused(forecast(noted_local([]), notes=[note(time=at(8), end_time=at(24), host=None)], **keys))
+
+    assert fragment in message
+
+
+def test_qwen_failure_drops_table_notes_and_fails_body_notes(hub):
+    hub.pipeline = FakeChronos3()
+    hub.pipeline.text_encoder = FakeEncoder(error=OSError("offline"))
+    raw = table_note(time=at(8), end_time=at(24), host=None)
+
+    body = answered(forecast(noted_local([raw]), notes_table="forecast_notes", horizon_steps=48))
+    assert "offline" in body["notes_warnings"][0] and hub.pipeline.noted_calls == []
+    failed(forecast(noted_local([]), notes=[note(time=at(8), end_time=at(24), host=None)], horizon_steps=48),
+           "model_unavailable", 503)
+
+
+def test_no_notes_load_no_qwen(hub):
+    hub.pipeline = FakeChronos3()
+
+    answered(forecast(noted_local([]), notes_table="forecast_notes", horizon_steps=48))
+    answered(forecast(noted_local([]), horizon_steps=48))
+
+    assert hub.pipeline.text_encoder.loads == []
+
+
+def test_backtest_counts_note_steps_from_its_cut(hub):
+    hub.pipeline = FakeChronos3()
+    local = noted_local([table_note(time=at(-4), end_time=at(4), host=None, direction="up", value=None, change_pct=50)])
+
+    answered(forecast(local, notes_table="forecast_notes", horizon_steps=48, backtest_points=8))
+
+    items = hub.pipeline.noted_calls[0].text.items
+    # the backtest's note runs to step 11, cut at its own last compared step, 7
+    assert [item.statements[0].episodes for item in items.values()] == [((-4, 3),), ((4, 7),)]
+
+
+def test_a_note_past_the_series_horizon_is_not_applied_though_the_backtest_is_longer(hub):
+    hub.pipeline = FakeChronos3()
+    fields = dict(time=at(30), end_time=at(40), host=None, direction="up", value=None, change_pct=50)
+    keys = dict(horizon_steps=24, backtest_points=48)
+
+    body = answered(forecast(noted_local([]), notes=[note(**fields)], **keys))
+    table = answered(forecast(noted_local([table_note(**fields)]), notes_table="forecast_notes", **keys))
+
+    assert body["results"][0]["notes"]["applied"] == []
+    assert [s["reason"] for s in body["results"][0]["notes"]["skipped"]] == ["outside the history and the forecast"]
+    assert table["results"][0]["notes"] == {"applied": [], "skipped": []}
+    assert hub.pipeline.noted_calls == []
+
+
+def test_a_backtest_past_the_native_length_is_named_in_the_refusal(hub):
+    hub.pipeline = FakeChronos3()
+    local = FakeLocal(history(1200, value=lambda i: 100.0 + i % 7))
+
+    message = refused(forecast(local, notes=[note(host=None)], horizon_steps=48, backtest_points=1100,
+                               max_forecast_points=2000))
+
+    assert message == "notes need a model call of at most 1024 points; backtest_points makes it 1100"
+
+
+def test_scheduled_run_warns_about_invalid_table_notes_only(hub):
+    hub.pipeline = FakeChronos3()
+    local = noted_local([table_note(direction="sideways"),
+                         table_note(time=at(30), host=None, direction="up", value=100.5, end_time=None)])
+
+    run_scheduled(local, notes_table="forecast_notes", horizon_steps="48")
+
+    warnings = local.messages("warn")
+    assert any("direction" in text for text in warnings)
+    assert not any("recent level" in text for text in warnings)
+
+
+def test_invalid_table_notes_are_reported_one_by_one_up_to_the_cap(hub):
+    hub.pipeline = FakeChronos3()
+    unparsable = [table_note(time=at(k), direction="sideways") for k in range(25)]
+    against_data = [table_note(time=at(30 + k), end_time=None, value=900) for k in range(3)]
+    local = noted_local(unparsable + against_data)
+
+    body = answered(forecast(local, notes_table="forecast_notes", horizon_steps=48))
+
+    warnings = body["notes_warnings"]
+    assert len(warnings) == 21 and warnings[-1] == "and 5 more invalid notes in 'forecast_notes'"
+    logged = [text for text in local.messages("warn") if "notes:" in text]
+    assert len(logged) == 21 and logged[-1].endswith("notes: and 8 more invalid notes in 'forecast_notes'")
+    assert len(body["results"][0]["notes"]["skipped"]) == 3
+
+
+def test_notes_field_is_written_only_with_notes_on(hub):
+    hub.pipeline = FakeChronos3()
+    local = noted_local([])
+
+    answered(forecast(local, horizon_steps=48, write_results=True))
+
+    assert all("notes" not in row.fields for row in local.written)

@@ -90,6 +90,14 @@ horizon_steps = 64
 # covariates. Requires a Chronos-2 model; not with query
 #covariate_fields = ["humidity", "pressure"]
 
+########## Notes ##########
+# Table of notes that a Chronos-3 model takes into account. Default: none, no notes
+#notes_table = "forecast_notes"
+
+# Database that holds notes_table; requires source_database.
+# Default: the database the data is read from
+#notes_database = "shared_notes"
+
 ########## Where the forecast goes ##########
 # Default: _forecasts.<source_measurement> in the trigger's database;
 # target_measurement is required when query reads several measurements

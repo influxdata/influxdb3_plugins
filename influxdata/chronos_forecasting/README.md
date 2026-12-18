@@ -542,7 +542,7 @@ Write notes like any other data:
 | `end_time`           | string         | End of the event, RFC 3339; empty: no end                                                       |
 | `value`              | float          | Level in the series' units                                                                      |
 | `change_pct`         | float, above 0 | Instead of `value`: change as a percent of the recent level, unsigned                           |
-| `exact`              | boolean        | The series holds exactly `value` (`shift` only); default: about `value`                         |
+| `exact`              | boolean        | States the level `value` itself (`shift` only); without it, see [Kinds](#kinds)                 |
 | `factor`             | float, above 1 | How many times noisier (`up`) or calmer (`down`) the series gets (`noise` only)                 |
 | `every`              | string         | Period of a recurrence or a cycle: a whole number and `s`, `min`, `h`, `d` or `w`               |
 | `until`              | string         | When a recurrence stops, RFC 3339                                                               |
@@ -585,6 +585,10 @@ Write notes like any other data:
 - `shift`: without `end_time` the shift is lasting. `shape` (`steady` or `curve`) describes the ramps, so it needs
   `ramp_up` or `ramp_down`. A `shift` with `ramp_down` needs `end_time`. With `every`, `end_time` is the length of each
   repeat and is required.
+  A lasting shift states `value` as the level the series goes to. A shift with `end_time` states it as a change from
+  the series' recent level, so on a series with a daily or weekly cycle the forecast in the window moves by that change
+  from its own level there and need not reach `value`. With `exact` the note states the level `value` itself; a model
+  follows an exact 0 most closely.
 - `anomaly`: marks a stretch of the history that was unusually high or low; the plugin measures its size from the data.
   It has no `value`.
 - `spike`: `shape` is the fade, `exponential` or `linear`; without `ramp_down` the spike is a one-step impulse and the
@@ -686,6 +690,10 @@ Two notes **contradict** each other when they share steps of a series and cannot
 another direction or `factor`, an `anomaly` up and an `anomaly` down, two `target` notes at one moment with different
 `value`, or the peak and trough of one cycle on the same steps.
 Other overlaps are not contradictions: the model reads all the sentences.
+
+The model reads the notes of a series together, so several notes can weaken each other, also in separate windows, and
+their order changes the forecast: the table's notes come first, newest first, then the request's in the order they are
+sent.
 
 | Source of the note       | Invalid                                                       | Inapplicable                                                                        | Contradicting                                               |
 |--------------------------|---------------------------------------------------------------|-------------------------------------------------------------------------------------|-------------------------------------------------------------|

@@ -15,26 +15,28 @@
 # horizon_steps (and the other way round). An unknown key or config_file_path
 # fails every request with bad_request.
 #
-# Every key below is optional here: a request can send what is missing.
+# Every key is commented out: an active key overrides the same key set as a
+# trigger argument or in an environment variable. Uncomment only the keys this
+# file sets. Every key is optional here: a request can send what is missing.
 # Durations: a whole number and s, min, h, d or w ("30s", "5min", "6h", "7d").
 
 ########## Endpoint defaults ##########
-# HuggingFace model ID: amazon/chronos-bolt-tiny|mini|small|base,
-# amazon/chronos-2, an original Chronos model, or a local path.
-# Default: amazon/chronos-bolt-tiny
-model = "amazon/chronos-bolt-tiny"
+# HuggingFace model ID: amazon/chronos-3-tiny|mini|small,
+# amazon/chronos-bolt-tiny|mini|small|base, amazon/chronos-2, an original
+# Chronos model, or a local path. Default: amazon/chronos-3-mini
+#model = "amazon/chronos-3-mini"
 
 # Interval levels, each between 0 and 1; a level the model cannot produce is
 # null in the response. Default: [0.5, 0.8]
-levels = [0.5, 0.8]
+#levels = [0.5, 0.8]
 
 # Most forecasts one request may produce (series x fields); more is refused
 # unless series_limit keeps fewer. Default: 100
-max_series = 100
+#max_series = 100
 
 # Most forecast points per series; a longer horizon, or backtest_points above
 # it, is refused. Default: 1024
-max_forecast_points = 1024
+#max_forecast_points = 1024
 
 ########## What to forecast: source_measurement + field, OR query ##########
 # Usually sent by each request.
@@ -94,8 +96,8 @@ max_forecast_points = 1024
 #history_end = "now"
 
 ########## Covariates ##########
-# Numeric fields other than field passed to a Chronos-2 model as past
-# covariates. Requires a Chronos-2 model; not with query
+# Numeric fields other than field passed to the model as past covariates.
+# Requires a Chronos-2 or Chronos-3 model; not with query
 #covariate_fields = ["humidity", "pressure"]
 
 ########## Notes ##########

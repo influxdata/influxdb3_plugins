@@ -7,17 +7,18 @@
 # environment. Example: for /plugins/configs/chronos_forecasting_scheduler.toml
 # use config_file_path=configs/chronos_forecasting_scheduler.toml
 #
-# Keys here override the trigger arguments; an argument this file does not set
-# still applies. An unknown key, config_file_path, write_results or
-# backtest_points fails every run with bad_request: a scheduled trigger always
-# writes and returns no response.
+# Every key is commented out: an active key overrides the same key set as a
+# trigger argument or in an environment variable. Uncomment only the keys this
+# file sets; an argument this file does not set still applies. An unknown key,
+# config_file_path, write_results or backtest_points fails every run with
+# bad_request: a scheduled trigger always writes and returns no response.
 #
 # Durations: a whole number and s, min, h, d or w ("30s", "5min", "6h", "7d").
 
 ########## What to forecast: source_measurement + field, OR query ##########
-# Measurement and numeric field to forecast
-source_measurement = "your_measurement"  # e.g., "cpu"
-field = "your_field"  # e.g., "usage"
+# Measurement and numeric field to forecast; required, here or in another source
+#source_measurement = "your_measurement"  # e.g., "cpu"
+#field = "your_field"  # e.g., "usage"
 
 # Instead of source_measurement and field: SQL whose result is forecast. The
 # timestamp column must be named time; text columns are series keys and each
@@ -33,7 +34,7 @@ field = "your_field"  # e.g., "usage"
 
 ########## Horizon: exactly one of the two ##########
 # Number of future points at the data spacing, an integer >= 1
-horizon_steps = 64
+#horizon_steps = 64
 # Or a duration converted to points by the data spacing
 #horizon_duration = "1h"
 
@@ -76,18 +77,18 @@ horizon_steps = 64
 #history_end = "now"
 
 ########## Model and intervals ##########
-# HuggingFace model ID: amazon/chronos-bolt-tiny|mini|small|base,
-# amazon/chronos-2, an original Chronos model, or a local path.
-# Default: amazon/chronos-bolt-tiny
-#model = "amazon/chronos-bolt-tiny"
+# HuggingFace model ID: amazon/chronos-3-tiny|mini|small,
+# amazon/chronos-bolt-tiny|mini|small|base, amazon/chronos-2, an original
+# Chronos model, or a local path. Default: amazon/chronos-3-mini
+#model = "amazon/chronos-3-mini"
 
 # Interval levels, each between 0 and 1, written as lower_<percent> and
 # upper_<percent>; a level the model cannot produce is not written.
 # Default: [0.5, 0.8]
 #levels = [0.5, 0.8]
 
-# Numeric fields other than field passed to a Chronos-2 model as past
-# covariates. Requires a Chronos-2 model; not with query
+# Numeric fields other than field passed to the model as past covariates.
+# Requires a Chronos-2 or Chronos-3 model; not with query
 #covariate_fields = ["humidity", "pressure"]
 
 ########## Notes ##########

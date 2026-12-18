@@ -94,8 +94,8 @@
         },
         {
             "name": "model",
-            "example": "amazon/chronos-bolt-tiny",
-            "description": "HuggingFace model ID: Chronos-Bolt, Chronos-2, Chronos-3 or original Chronos. Default: amazon/chronos-bolt-tiny.",
+            "example": "amazon/chronos-3-mini",
+            "description": "HuggingFace model ID: Chronos-Bolt, Chronos-2, Chronos-3 or original Chronos. Default: amazon/chronos-3-mini.",
             "required": false
         },
         {
@@ -246,8 +246,8 @@
         },
         {
             "name": "model",
-            "example": "amazon/chronos-bolt-tiny",
-            "description": "Default HuggingFace model ID. Default: amazon/chronos-bolt-tiny.",
+            "example": "amazon/chronos-3-mini",
+            "description": "Default HuggingFace model ID. Default: amazon/chronos-3-mini.",
             "required": false
         },
         {
@@ -410,8 +410,8 @@
         },
         {
             "name": "model",
-            "example": "amazon/chronos-bolt-tiny",
-            "description": "HuggingFace model ID or a local path. Default: amazon/chronos-bolt-tiny.",
+            "example": "amazon/chronos-3-mini",
+            "description": "HuggingFace model ID or a local path. Default: amazon/chronos-3-mini.",
             "required": false
         },
         {
@@ -548,7 +548,7 @@ from influxdata_plugin_utils.sources import (
 from influxdata_plugin_utils.validation import Validator
 from influxdata_plugin_utils.write import write_data
 
-DEFAULT_MODEL = "amazon/chronos-bolt-tiny"
+DEFAULT_MODEL = "amazon/chronos-3-mini"
 DEFAULT_LEVELS = (0.5, 0.8)
 DEFAULT_POINT_LIMIT = 512
 # Without window, measurement mode reads point_limit buckets of sampling_interval

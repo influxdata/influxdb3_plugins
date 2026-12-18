@@ -2802,10 +2802,6 @@ def metadata() -> dict:
     return json.loads(plugin.__doc__)
 
 
-def active_keys(name: str) -> set:
-    return set(tomllib.loads((PLUGIN_DIR / name).read_text()))
-
-
 def test_metadata_names_only_keys_the_plugin_takes():
     meta = metadata()
 
@@ -2817,9 +2813,15 @@ def test_metadata_names_only_keys_the_plugin_takes():
     assert {entry["name"] for entry in meta["http_body_config"]} == {*plugin.SETTING_NAMES, "notes"}
 
 
-def test_toml_templates_set_only_keys_the_plugin_takes():
-    assert active_keys("chronos_forecasting_scheduler.toml") <= set(plugin.SCHEDULED_NAMES)
-    assert active_keys("chronos_forecasting_http.toml") <= set(plugin.SETTING_NAMES)
+@pytest.mark.parametrize("template, names", [
+    ("chronos_forecasting_scheduler.toml", plugin.SCHEDULED_NAMES),
+    ("chronos_forecasting_http.toml", plugin.SETTING_NAMES),
+])
+def test_a_toml_template_sets_nothing_until_uncommented_and_then_names_every_key(template, names):
+    text = (PLUGIN_DIR / template).read_text()
+
+    assert tomllib.loads(text) == {}
+    assert set(tomllib.loads(re.sub(r"^#(?=\S)", "", text, flags=re.MULTILINE))) == set(names)
 
 
 def test_manifest_matches_the_plugin():

@@ -80,7 +80,7 @@
     {
       "id": "amazon/chronos-2",
       "label": "Chronos-2",
-      "description": "Most accurate in Amazon's benchmarks; takes covariates; 478 MB download",
+      "description": "Takes covariates; 478 MB download",
       "default": false,
       "levels": [
         0.5,
@@ -95,7 +95,7 @@
     {
       "id": "amazon/chronos-3-tiny",
       "label": "Chronos-3 (tiny)",
-      "description": "Newest; takes covariates; 50 MB download",
+      "description": "More accurate than Chronos-2 in Amazon's benchmarks; takes covariates and notes; 50 MB download",
       "default": false,
       "levels": [
         0.5,
@@ -111,7 +111,7 @@
     {
       "id": "amazon/chronos-3-mini",
       "label": "Chronos-3 (mini)",
-      "description": "Newest; takes covariates; 93 MB download",
+      "description": "More accurate than Chronos-2 in Amazon's benchmarks; takes covariates and notes; 93 MB download",
       "default": true,
       "levels": [
         0.5,
@@ -127,7 +127,7 @@
     {
       "id": "amazon/chronos-3-small",
       "label": "Chronos-3 (small)",
-      "description": "Newest; takes covariates; 311 MB download",
+      "description": "The most accurate of the three Chronos-3 sizes in Amazon's benchmarks; takes covariates and notes; 311 MB download",
       "default": false,
       "levels": [
         0.5,

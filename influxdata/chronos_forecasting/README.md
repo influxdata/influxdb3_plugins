@@ -57,6 +57,10 @@ request with the forecast.
 
    A running server keeps the packages it has already loaded, so restart InfluxDB after installing or upgrading them.
 
+When you upgrade from Chronos Forecasting 1.3 to 1.4, the default model changes from
+`amazon/chronos-bolt-tiny` to `amazon/chronos-3-mini`. To keep the previous model, set `model`
+to `amazon/chronos-bolt-tiny` in the trigger configuration or in the HTTP request.
+
 ### Plugin metadata
 
 This plugin includes a JSON metadata schema in its docstring that defines supported trigger types and configuration

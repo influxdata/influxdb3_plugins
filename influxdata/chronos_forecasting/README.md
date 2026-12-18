@@ -92,7 +92,7 @@ In trigger arguments every value is a string; see [Value formats](#value-formats
 | `horizon_steps`       | integer ≥ 1     | required²                         | Forecast length in points at the data spacing                                                                                               |
 | `horizon_duration`    | duration        | required²                         | Forecast length as a duration, converted to points by the data spacing                                                                      |
 | `levels`              | list of numbers | `0.5 0.8`                         | Interval levels, each between 0 and 1; a level the model cannot produce is not written                                                      |
-| `model`               | string          | `amazon/chronos-bolt-tiny`        | HuggingFace model ID or a local path; see [Models](#models)                                                                                 |
+| `model`               | string          | `amazon/chronos-3-mini`           | HuggingFace model ID or a local path; see [Models](#models)                                                                                 |
 | `target_measurement`  | string          | `_forecasts.<source_measurement>` | Measurement the forecast is written to; required when `query` reads several measurements                                                    |
 | `target_database`     | string          | the trigger's database            | Database the forecast is written to                                                                                                         |
 | `forecast_id`         | string          | none                              | Tag `forecast_id` in every row, so forecasts of one series with different settings keep their own rows                                      |
@@ -136,7 +136,8 @@ Every parameter can also come from an environment variable of the InfluxDB serve
 #### Example scheduled TOML configuration
 
 [chronos_forecasting_scheduler.toml](chronos_forecasting_scheduler.toml) lists every key a scheduled trigger accepts,
-with its default.
+with its default. Every key is commented out, as an active key overrides the trigger arguments: uncomment only the
+keys the file sets.
 A query, which has commas, set through a file:
 
 ```toml
@@ -241,7 +242,7 @@ The trigger's arguments and TOML file set defaults for the same keys; see
 | `horizon_steps`       | integer ≥ 1                     | required²                         | Forecast length in points at the data spacing                                                                                               |
 | `horizon_duration`    | duration                        | required²                         | Forecast length as a duration, converted to points by the data spacing                                                                      |
 | `levels`              | list of numbers                 | `[0.5, 0.8]`                      | Interval levels, each between 0 and 1; a level the model cannot produce is `null` in the response and not written                           |
-| `model`               | string                          | `amazon/chronos-bolt-tiny`        | HuggingFace model ID or a local path; see [Models](#models)                                                                                 |
+| `model`               | string                          | `amazon/chronos-3-mini`           | HuggingFace model ID or a local path; see [Models](#models)                                                                                 |
 | `write_results`       | boolean                         | `false`                           | Also write the forecast, as the scheduled trigger does; see [Output data structure](#output-data-structure)                                 |
 | `target_measurement`  | string                          | `_forecasts.<source_measurement>` | Measurement the forecast is written to; required when `query` reads several measurements                                                    |
 | `target_database`     | string                          | the trigger's database            | Database the forecast is written to                                                                                                         |
@@ -323,7 +324,8 @@ can never name it.
 #### Example HTTP TOML configuration
 
 [chronos_forecasting_http.toml](chronos_forecasting_http.toml) lists every key an HTTP trigger accepts, with its
-default: the endpoint's model, levels and limits are set, the rest is left for each request.
+default. Every key is commented out, as an active key overrides the trigger arguments: uncomment only the keys the
+file sets.
 
 ```bash
 influxdb3 create trigger \
@@ -372,7 +374,7 @@ A series without enough history carries its own error instead of a forecast.
 ```json
 {
   "status": "ok",
-  "model": "amazon/chronos-bolt-tiny",
+  "model": "amazon/chronos-3-mini",
   "levels": [
     0.5,
     0.8
@@ -811,6 +813,7 @@ Expected output for host `web-1`: the limit applies and the table's shift is can
 | `amazon/chronos-3-tiny`, `-mini`, `-small`             | up to 0.99      | 32768 points | 1024 steps     |
 | original Chronos (`amazon/chronos-t5-*`)               | any             | 512 points   | 64 steps       |
 
+- The default is `amazon/chronos-3-mini`. `amazon/chronos-bolt-tiny` is the smallest and fastest model.
 - A horizon past the native one is extended autoregressively, at lower quality, and the plugin logs a warning.
 - A level whose bounds fall outside the quantiles the model was trained on is left out rather than extrapolated:
   Chronos-Bolt is trained on quantiles 0.1–0.9, Chronos-2 on 0.01–0.99.
@@ -1123,7 +1126,8 @@ These are no-ops when running outside Docker with a normal user environment.
 
 **Slow inference**
 
-- `chronos-bolt-tiny` (~8M parameters) forecasts in milliseconds on CPU; `amazon/chronos-2` takes seconds.
+- A larger model takes longer: `amazon/chronos-3-small` several times longer than the default
+  `amazon/chronos-3-mini`. `amazon/chronos-bolt-tiny` (~8M parameters) is the fastest on CPU.
 - Series with notes are forecast in separate model calls, and the first forecast with an applied note loads the notes
   model.
 - Only the first run after a restart loads the model; later runs reuse it.

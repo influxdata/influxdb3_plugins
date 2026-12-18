@@ -29,7 +29,7 @@
       "id": "amazon/chronos-bolt-tiny",
       "label": "Chronos-Bolt (tiny)",
       "description": "Fastest; 35 MB download",
-      "default": true,
+      "default": false,
       "levels": [
         0.5,
         0.8
@@ -112,7 +112,7 @@
       "id": "amazon/chronos-3-mini",
       "label": "Chronos-3 (mini)",
       "description": "Newest; takes covariates; 93 MB download",
-      "default": false,
+      "default": true,
       "levels": [
         0.5,
         0.8,

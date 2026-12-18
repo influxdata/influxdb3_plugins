@@ -359,7 +359,7 @@
                 "docs_file_link": "https://github.com/influxdata/influxdb3_plugins/blob/main/influxdata/chronos_forecasting/README.md",
                 "required_plugins": [],
                 "required_libraries": ["chronos-forecasting>=3.0.0,<4", "torch>=2.7,<3", "influxdata-plugin-utils>=0.5.0,<1"],
-                "last_update": "2026-12-17",
+                "last_update": "2026-12-18",
                 "trigger_types_supported": ["scheduler", "http"]
             },
             {

@@ -518,6 +518,7 @@ import uuid
 from collections import namedtuple
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -573,6 +574,9 @@ HTTP_STATUS = {
     "unauthorized": 401,
     "model_unavailable": 503,
     "timeout": 504,
+    "packages_missing": 500,
+    "restart_needed": 500,
+    "packages_broken": 500,
     "internal": 500,
     "other": 400,
 }
@@ -1121,13 +1125,19 @@ _SPIKE_SERIES_SHAPES = ("bell", "plateau", "tent")
 class NoteInvalid(ValueError):
     """A note that breaks the rules of its kind; the message starts with the column."""
 
+    code = "invalid"
+
 
 class NoteSkipped(ValueError):
     """A valid note that does not apply to the series or the window."""
 
+    code = "not_applicable"
+
 
 class NoteOutside(NoteSkipped):
     """A valid note whose event lies wholly outside the history and the forecast."""
+
+    code = "outside_window"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1168,9 +1178,22 @@ class Note:
         )
 
     def label(self) -> dict:
-        """The note as reported in a response."""
+        """The note as messages and a response show it."""
         time = None if self.time_ns is None else _iso(self.time_ns)
         return {"time": time, "kind": self.kind, "direction": self.direction}
+
+    def identity(self) -> dict:
+        """The note's key as a response reports it."""
+        return {
+            # A string: JavaScript rounds integers this large.
+            "time_ns": None if self.time_ns is None else str(self.time_ns),
+            "source_database": self.source_database,
+            "source_measurement": self.source_measurement,
+            "field": self.field,
+            "kind": self.kind,
+            "direction": self.direction,
+            "tags": dict(self.tags),
+        }
 
 
 def _note_time(raw: dict, column: str, origin: str) -> int | None:
@@ -1366,7 +1389,11 @@ MAX_TABLE_NOTES = 10_000
 # Invalid table notes a run reports one by one; the rest are counted in one line.
 MAX_INVALID_NOTE_LINES = 20
 
-TableNotes = namedtuple("TableNotes", "notes invalid warnings")
+# Why notes of a run were not used: a code, the text of notes_warnings, and the note's key or None.
+NotesIssue = namedtuple("NotesIssue", "code message note")
+# A table row that breaks a rule: its label for messages, its key and the reason.
+InvalidRow = namedtuple("InvalidRow", "label identity reason")
+TableNotes = namedtuple("TableNotes", "notes invalid issues")
 
 
 def _table_note_label(raw: dict) -> dict:
@@ -1374,6 +1401,18 @@ def _table_note_label(raw: dict) -> dict:
     if isinstance(time, int) and not isinstance(time, bool):
         time = _iso(time)
     return {"time": time, "kind": raw.get("kind"), "direction": raw.get("direction")}
+
+
+def _table_note_identity(raw: dict) -> dict:
+    """The key of a table row that did not parse, in the shape of Note.identity()."""
+    # As in a parsed note, values are strings and an empty one means absent.
+    given = {name: str(value) for name, value in raw.items() if value != ""}
+    columns = ("source_database", "source_measurement", "field", "kind", "direction")
+    return {
+        "time_ns": given.get("time"),
+        **{column: given.get(column) for column in columns},
+        "tags": {name: given[name] for name in sorted(set(given) - set(NOTE_COLUMNS))},
+    }
 
 
 def _capped_invalid(lines: list[str], table: str) -> list[str]:
@@ -1395,36 +1434,40 @@ def _read_table_notes(influxdb3_local, req: ForecastRequest, span_end_ns: int) -
         span_end_ns: End of the forecast window, in nanoseconds.
 
     Returns:
-        The notes, the rows that broke a rule (row label, reason) and run-level warnings.
+        The notes, the rows that broke a rule and the run-level issues.
     """
     notes: list[Note] = []
-    invalid: list[tuple[dict, str]] = []
-    warnings: list[str] = []
+    invalid: list[InvalidRow] = []
+    issues: list[NotesIssue] = []
     table = req.notes_table
     if not table:
-        return TableNotes(notes, invalid, warnings)
+        return TableNotes(notes, invalid, issues)
     database = req.notes_database or req.source_database
     where = f"database {database!r}" if database else "the trigger's database"
     try:
         schema = get_schema(influxdb3_local, table, database=database, exclude_time=False, use_cache=False)
     except ValueError:
-        warnings.append(
+        message = (
             f"notes table {table!r} not found in {database or "the trigger's database"}; "
             "forecasting without notes"
         )
-        return TableNotes(notes, invalid, warnings)
+        issues.append(NotesIssue("table_not_found", message, None))
+        return TableNotes(notes, invalid, issues)
     except Exception as exc:
-        warnings.append(f"cannot read notes table {table!r} in {where}: {type(exc).__name__}")
-        return TableNotes(notes, invalid, warnings)
+        message = f"cannot read notes table {table!r} in {where}: {type(exc).__name__}"
+        issues.append(NotesIssue("table_unreadable", message, None))
+        return TableNotes(notes, invalid, issues)
     sql = f"SELECT * FROM {_quote_ident(table)} WHERE time <= $span_end ORDER BY time DESC LIMIT {MAX_TABLE_NOTES + 1}"
     try:
         rows = _run_query(influxdb3_local, sql, {"span_end": _iso(span_end_ns)}, database)
     except Exception as exc:
-        warnings.append(f"cannot read notes table {table!r} in {where}: {type(exc).__name__}")
-        return TableNotes(notes, invalid, warnings)
+        message = f"cannot read notes table {table!r} in {where}: {type(exc).__name__}"
+        issues.append(NotesIssue("table_unreadable", message, None))
+        return TableNotes(notes, invalid, issues)
     if len(rows) > MAX_TABLE_NOTES:
         rows = rows[:MAX_TABLE_NOTES]
-        warnings.append(f"notes table {table!r} has more than {MAX_TABLE_NOTES} notes; only the newest are read")
+        message = f"notes table {table!r} has more than {MAX_TABLE_NOTES} notes; only the newest are read"
+        issues.append(NotesIssue("too_many_notes", message, None))
     data_tags = {name for name, data_type in schema.items() if data_type == TAG_DATA_TYPE} - set(NOTE_COLUMNS)
     readable = set(NOTE_COLUMNS) | data_tags
     for row in rows:
@@ -1434,8 +1477,8 @@ def _read_table_notes(influxdb3_local, req: ForecastRequest, span_end_ns: int) -
         try:
             notes.append(_parse_note(raw, "table"))
         except NoteInvalid as exc:
-            invalid.append((_table_note_label(raw), str(exc)))
-    return TableNotes(notes, invalid, warnings)
+            invalid.append(InvalidRow(_table_note_label(raw), _table_note_identity(raw), str(exc)))
+    return TableNotes(notes, invalid, issues)
 
 
 def _needs_database(note: Note, req: ForecastRequest) -> bool:
@@ -2142,6 +2185,8 @@ def _note_statement(note: Note, ctx: SeriesContext) -> Statement:
     )
 
 
+# A note the model was not told about: why, as a code and a text.
+SkippedNote = namedtuple("SkippedNote", "note code reason")
 SeriesNotes = namedtuple("SeriesNotes", "applied skipped invalid unknown_database")
 # Fewest observed points the library measures a sentence's numbers against (context_frame's MIN_VALUES).
 MIN_NOTE_POINTS = 8
@@ -2267,7 +2312,7 @@ def _series_notes(
 
     Returns:
         The applied (note, statement) pairs (the peak and trough of one cycle period share a
-        statement), the skipped and invalid (note, reason) pairs, and the number of notes
+        statement), the skipped and invalid notes as SkippedNote, and the number of notes
         naming a source_database the request cannot compare.
 
     Raises:
@@ -2281,7 +2326,8 @@ def _series_notes(
             matched.append(note)
     if np.count_nonzero(np.isfinite(ctx.values)) < MIN_NOTE_POINTS:
         reason = f"too little history: fewer than {MIN_NOTE_POINTS} observed points"
-        return SeriesNotes([], [(note, reason) for note in matched], [], unknown_database)
+        skipped = [SkippedNote(note, "too_little_history", reason) for note in matched]
+        return SeriesNotes([], skipped, [], unknown_database)
     applied, skipped, invalid = [], [], []
     for note in matched:
         if note.kind == "cycle":
@@ -2291,21 +2337,22 @@ def _series_notes(
         except NoteInvalid as error:
             if note.origin == "body":
                 raise _body_note_error(note, series, str(error)) from None
-            invalid.append((note, str(error)))
+            invalid.append(SkippedNote(note, error.code, str(error)))
         except NoteSkipped as error:
             if note.origin == "body" or not isinstance(error, NoteOutside):
-                skipped.append((note, str(error)))
+                skipped.append(SkippedNote(note, error.code, str(error)))
     cycles = [note for note in matched if note.kind == "cycle"]
     while True:
         cycle_applied, cycle_skipped = _cycle_statements(cycles, ctx)
         refused = _refuse_contradictions(applied + cycle_applied, series, ctx)
-        invalid.extend(refused.items())
+        invalid.extend(SkippedNote(note, "contradiction", reason) for note, reason in refused.items())
         applied = [pair for pair in applied if pair[0] not in refused]
         if not any(note.kind == "cycle" for note in refused):
             break
         # The cycles of a series share one sentence: state it again without the refused ones.
         cycles = [note for note in cycles if note not in refused]
-    return SeriesNotes(applied + cycle_applied, skipped + cycle_skipped, invalid, unknown_database)
+    skipped += [SkippedNote(note, NoteSkipped.code, reason) for note, reason in cycle_skipped]
+    return SeriesNotes(applied + cycle_applied, skipped, invalid, unknown_database)
 
 
 # ---------------------------------------------------------------------------
@@ -3255,12 +3302,14 @@ def _too_few_message(req: ForecastRequest, observed: int) -> str:
 
 
 # A run's notes, by id of each series: its SeriesNotes and the statements of its forecast and
-# backtest inputs; the run warnings; the notes model, or None.
-NotesRun = namedtuple("NotesRun", "per_series statements check_statements warnings encoder")
+# backtest inputs; the run warnings and the issues behind them; the notes model, or None.
+NotesRun = namedtuple("NotesRun", "per_series statements check_statements warnings issues encoder")
 
 
-def _without_text_reason(req: ForecastRequest, pipeline, longest: int, length: int) -> str | None:
-    """Why the model cannot take notes in this run, or None.
+def _without_text_reason(
+    req: ForecastRequest, pipeline, longest: int, length: int
+) -> tuple[str, str] | None:
+    """Why the model cannot take notes in this run, as a code and a text, or None.
 
     Args:
         req: The request.
@@ -3269,12 +3318,13 @@ def _without_text_reason(req: ForecastRequest, pipeline, longest: int, length: i
         length: Steps of the model call; more than longest when backtest_points is.
     """
     if not isinstance(pipeline, Chronos3Pipeline) or pipeline.text_encoder is None:
-        return f"notes need a Chronos-3 model, got {req.model!r}"
+        return "model_not_supported", f"notes need a Chronos-3 model, got {req.model!r}"
     native = pipeline.model_prediction_length
     if longest > native:
-        return f"notes need a horizon of at most {native} points, got {longest}"
+        return "horizon_too_long", f"notes need a horizon of at most {native} points, got {longest}"
     if length > native:
-        return f"notes need a model call of at most {native} points; backtest_points makes it {length}"
+        reason = f"notes need a model call of at most {native} points; backtest_points makes it {length}"
+        return "horizon_too_long", reason
     return None
 
 
@@ -3344,25 +3394,30 @@ def _plan_notes(
 
     Returns:
         By id of each series: its notes, and the statements of its forecast and backtest
-        inputs that have any; the run warnings; the notes model, when some input has statements.
+        inputs that have any; the run warnings and issues, every invalid table note among the
+        issues; the notes model, when some input has statements.
 
     Raises:
         ForecastError: bad_request for body notes the model cannot take or that break a rule;
             model_unavailable when the notes model does not load and a body note applies.
     """
-    warnings: list[str] = []
-    invalid_rows: list[str] = []
+    issues: list[NotesIssue] = []
+    invalid_issues: list[NotesIssue] = []
     per_series: dict[int, SeriesNotes] = {}
-    reason = _without_text_reason(req, pipeline, max(horizons.values()), length)
-    if reason:
+    without_text = _without_text_reason(req, pipeline, max(horizons.values()), length)
+    if without_text:
+        code, reason = without_text
         if req.body_notes:
             raise ForecastError("bad_request", reason)
-        warnings.append(f"{reason}; forecasting without notes")
+        issues.append(NotesIssue(code, f"{reason}; forecasting without notes", None))
     else:
         span_end_ns = max(series.times[-1] + horizons[id(series)] * series.step_ns for series in ready)
         table = _read_table_notes(influxdb3_local, req, span_end_ns)
-        warnings += table.warnings
-        invalid_rows = [f"note {label} in {req.notes_table!r}: {why}" for label, why in table.invalid]
+        issues += table.issues
+        invalid_issues = [
+            NotesIssue("invalid_note", f"note {row.label} in {req.notes_table!r}: {row.reason}", row.identity)
+            for row in table.invalid
+        ]
         candidates = _overlay(table.notes, list(req.body_notes))
         if candidates:
             for series in ready:
@@ -3371,9 +3426,8 @@ def _plan_notes(
         # Every series counts the same notes, so the count is reported once.
         unknown = max((notes.unknown_database for notes in per_series.values()), default=0)
         if unknown:
-            warnings.append(
-                f"{unknown} notes name a source_database; set source_database so the plugin can match them"
-            )
+            message = f"{unknown} notes name a source_database; set source_database so the plugin can match them"
+            issues.append(NotesIssue("source_database_missing", message, None))
 
     statements = {key: _distinct_statements(notes.applied) for key, notes in per_series.items() if notes.applied}
     check_statements, encoder = {}, None
@@ -3383,10 +3437,12 @@ def _plan_notes(
         except ForecastError as exc:
             if any(note.origin == "body" for notes in per_series.values() for note, _ in notes.applied):
                 raise
-            warnings.append(f"{exc.message}; forecasting without notes")
+            code = "notes_model_failed"
+            issues.append(NotesIssue(code, f"{exc.message}; forecasting without notes", None))
             per_series = {
                 key: notes._replace(
-                    applied=[], skipped=notes.skipped + [(note, exc.message) for note, _ in notes.applied]
+                    applied=[],
+                    skipped=notes.skipped + [SkippedNote(note, code, exc.message) for note, _ in notes.applied],
                 )
                 for key, notes in per_series.items()
             }
@@ -3398,12 +3454,14 @@ def _plan_notes(
         f"note {note.label()} for {series.field} {series.tags}: {why}"
         for series in ready
         if id(series) in per_series
-        for note, why in per_series[id(series)].invalid
+        for note, _, why in per_series[id(series)].invalid
     ]
+    warnings = [issue.message for issue in issues]
+    invalid_rows = [issue.message for issue in invalid_issues]
     for text in warnings + _capped_invalid(invalid_rows + invalid_data, req.notes_table):
         influxdb3_local.warn(f"[{task_id}] notes: {text}")
     warnings += _capped_invalid(invalid_rows, req.notes_table)
-    return NotesRun(per_series, statements, check_statements, warnings, encoder)
+    return NotesRun(per_series, statements, check_statements, warnings, issues + invalid_issues, encoder)
 
 
 def _notes_result(notes: SeriesNotes | None) -> dict:
@@ -3411,8 +3469,11 @@ def _notes_result(notes: SeriesNotes | None) -> dict:
     if notes is None:
         return {"applied": [], "skipped": []}
     return {
-        "applied": [note.label() for note, _ in notes.applied],
-        "skipped": [{**note.label(), "reason": why} for note, why in notes.invalid + notes.skipped],
+        "applied": [{**note.label(), "note": note.identity()} for note, _ in notes.applied],
+        "skipped": [
+            {**note.label(), "reason": why, "code": code, "note": note.identity()}
+            for note, code, why in notes.invalid + notes.skipped
+        ],
     }
 
 
@@ -3615,6 +3676,7 @@ def _run_forecast(influxdb3_local, req: ForecastRequest, task_id: str) -> dict:
                 ) from exc
     if notes and notes.warnings:
         response["notes_warnings"] = notes.warnings
+        response["notes_issues"] = [issue._asdict() for issue in notes.issues]
 
     if req.write_results:
         _write(influxdb3_local, req, lines, task_id)
@@ -3629,25 +3691,46 @@ def _error_body(exc: ForecastError) -> dict:
 REQUIRED_PACKAGES = ("chronos-forecasting>=3.0.0,<4", "torch>=2.7,<3", "influxdata-plugin-utils>=0.5.0,<1")
 
 
-def _package_hint() -> str:
-    """What to do about packages that failed to import, by the installed chronos-forecasting."""
+def _process_start() -> float:
+    """When the InfluxDB process started, in epoch seconds; readable on Linux only."""
+    with open("/proc/self/stat") as file:
+        # The process name, in parentheses, may hold spaces; field 22 is the start in ticks since boot.
+        ticks = int(file.read().rpartition(")")[2].split()[19])
+    with open("/proc/stat") as file:
+        boot = next(int(line.split()[1]) for line in file if line.startswith("btime "))
+    return boot + ticks / os.sysconf("SC_CLK_TCK")
+
+
+def _restarted_since_install() -> bool:
+    """Whether InfluxDB started after the newest package was installed; False when that is unknown."""
+    try:
+        packages = Path(importlib.metadata.distribution("chronos-forecasting").locate_file(""))
+        # ctime: unlike mtime, copying an environment does not preserve it.
+        installed = max(info.stat().st_ctime for info in packages.glob("*.dist-info"))
+        # A start in the future is a misread clock, as in containers that report their own boot time.
+        return installed < _process_start() <= _time.time()
+    except Exception:
+        return False
+
+
+def _packages_error() -> ForecastError | None:
+    """Why the plugin's packages failed to import and what to do, or None when they imported."""
+    if PACKAGES_ERROR is None:
+        return None
     try:
         installed = importlib.metadata.version("chronos-forecasting")
     except importlib.metadata.PackageNotFoundError:
         installed = None
     if installed and installed.split(".")[0] == "3":
-        return (
+        code = "packages_broken" if _restarted_since_install() else "restart_needed"
+        hint = (
             f"chronos-forecasting {installed} is installed: restart InfluxDB "
             "if packages were installed or upgraded while it was running"
         )
-    return "install " + " ".join(f'"{package}"' for package in REQUIRED_PACKAGES) + " and restart InfluxDB"
-
-
-def _packages_error() -> str | None:
-    """Why the plugin's packages failed to import and what to do, or None when they imported."""
-    if PACKAGES_ERROR is None:
-        return None
-    return f"{type(PACKAGES_ERROR).__name__}: {PACKAGES_ERROR}; {_package_hint()}"
+    else:
+        code = "packages_missing"
+        hint = "install " + " ".join(f'"{package}"' for package in REQUIRED_PACKAGES) + " and restart InfluxDB"
+    return ForecastError(code, f"{type(PACKAGES_ERROR).__name__}: {PACKAGES_ERROR}; {hint}")
 
 
 # ===========================================================================
@@ -3703,8 +3786,8 @@ def process_request(
     task_id = str(uuid.uuid4())[:8]
     packages_error = _packages_error()
     if packages_error:
-        influxdb3_local.error(f"[{task_id}] internal: {packages_error}")
-        return {"status": "error", "code": "internal", "message": packages_error}, HTTP_STATUS["internal"]
+        influxdb3_local.error(f"[{task_id}] {packages_error.code}: {packages_error.message}")
+        return _error_body(packages_error), HTTP_STATUS[packages_error.code]
     try:
         _refuse_unknown_headers(request_headers)
         try:
@@ -3759,7 +3842,7 @@ def process_scheduled_call(
     task_id = str(uuid.uuid4())[:8]
     packages_error = _packages_error()
     if packages_error:
-        influxdb3_local.error(f"[{task_id}] internal: {packages_error}")
+        influxdb3_local.error(f"[{task_id}] {packages_error.code}: {packages_error.message}")
         return None
     try:
         try:

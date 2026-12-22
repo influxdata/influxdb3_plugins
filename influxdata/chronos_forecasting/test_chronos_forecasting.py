@@ -8,11 +8,13 @@ for the live test plan.
 
 import importlib.metadata
 import importlib.util
+import io
 import itertools
 import json
 import math
 import re
 import sys
+import time
 import tomllib
 import types
 from collections import namedtuple
@@ -2864,13 +2866,24 @@ def test_the_package_hint_names_the_requirements():
     assert plugin.REQUIRED_PACKAGES == requirements
 
 
-@pytest.mark.parametrize("installed, hint", [
-    ("2.3.2", 'install "chronos-forecasting>=3.0.0,<4" "torch>=2.7,<3" "influxdata-plugin-utils>=0.5.0,<1" '
-              "and restart InfluxDB"),
-    ("3.0.0", "chronos-forecasting 3.0.0 is installed: restart InfluxDB "
-              "if packages were installed or upgraded while it was running"),
+def unreadable_start():
+    raise PermissionError("/proc/self/stat")
+
+
+INSTALL_HINT = ('install "chronos-forecasting>=3.0.0,<4" "torch>=2.7,<3" "influxdata-plugin-utils>=0.5.0,<1" '
+                "and restart InfluxDB")
+RESTART_HINT = ("chronos-forecasting 3.0.0 is installed: restart InfluxDB "
+                "if packages were installed or upgraded while it was running")
+
+
+@pytest.mark.parametrize("installed, process_start, code, hint", [
+    ("2.3.2", lambda: math.inf, "packages_missing", INSTALL_HINT),
+    ("3.0.0", lambda: 0.0, "restart_needed", RESTART_HINT),
+    ("3.0.0", time.time, "packages_broken", RESTART_HINT),
+    ("3.0.0", lambda: math.inf, "restart_needed", RESTART_HINT),
+    ("3.0.0", unreadable_start, "restart_needed", RESTART_HINT),
 ])
-def test_runs_on_chronos_2_log_and_return_what_to_do(monkeypatch, installed, hint):
+def test_runs_on_chronos_2_log_and_return_what_to_do(monkeypatch, installed, process_start, code, hint):
     chronos_2 = types.ModuleType("chronos")
     chronos_2.__path__ = []
     monkeypatch.setitem(sys.modules, "chronos", chronos_2)
@@ -2880,14 +2893,25 @@ def test_runs_on_chronos_2_log_and_return_what_to_do(monkeypatch, installed, hin
     spec = importlib.util.spec_from_file_location("chronos_forecasting_on_2x", PLUGIN_DIR / "chronos_forecasting.py")
     on_chronos_2 = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(on_chronos_2)
+    monkeypatch.setattr(on_chronos_2, "_process_start", process_start)
     local = FakeLocal()
     message = f"ModuleNotFoundError: No module named 'chronos.chronos3'; {hint}"
 
     answer = on_chronos_2.process_request(local, {}, {}, b"{}", {})
     on_chronos_2.process_scheduled_call(local, datetime.now(timezone.utc), {})
 
-    assert answer == ({"status": "error", "code": "internal", "message": message}, 500)
-    assert [text.split("] ", 1)[1] for text in local.messages("error")] == [f"internal: {message}"] * 2
+    assert answer == ({"status": "error", "code": code, "message": message}, 500)
+    assert [text.split("] ", 1)[1] for text in local.messages("error")] == [f"{code}: {message}"] * 2
+
+
+def test_the_process_start_is_the_boot_time_plus_the_start_ticks(monkeypatch):
+    # fields 3 to 21, then the start in ticks; the process name holds a space and a parenthesis
+    files = {"/proc/self/stat": f"7 (influx) db) S {'1 ' * 18}{250 * 100} 0",
+             "/proc/stat": "cpu 1 2\nbtime 1800000000\nprocesses 9\n"}
+    monkeypatch.setattr(plugin, "open", lambda path: io.StringIO(files[path]), raising=False)
+    monkeypatch.setattr(plugin.os, "sysconf", lambda name: 100, raising=False)
+
+    assert plugin._process_start() == 1_800_000_250
 
 
 # ---------------------------------------------------------------------------
@@ -3070,7 +3094,8 @@ def test_table_notes_are_read_from_the_notes_database():
 def test_missing_notes_table_gives_a_warning_and_no_notes():
     read = plugin._read_table_notes(FakeLocal(history()), make_request(notes_table="nope"), NOW)
 
-    assert read.notes == [] and "nope" in read.warnings[0]
+    assert read.notes == []
+    assert [issue.code for issue in read.issues] == ["table_not_found"] and "nope" in read.issues[0].message
 
 
 def test_table_with_a_wrongly_typed_column_skips_its_rows():
@@ -3080,7 +3105,7 @@ def test_table_with_a_wrongly_typed_column_skips_its_rows():
     read = plugin._read_table_notes(local, make_request(notes_table="forecast_notes"), NOW)
 
     assert read.notes == []
-    assert [reason.split(":")[0] for _, reason in read.invalid] == ["value", "value"]
+    assert [row.reason.split(":")[0] for row in read.invalid] == ["value", "value"]
 
 
 @pytest.mark.parametrize("host_type, tags", [(TAG, (("host", "web-1"),)), ("Utf8", ())])
@@ -3090,7 +3115,7 @@ def test_only_tag_columns_scope_a_table_note(host_type, tags):
     read = plugin._read_table_notes(local, make_request(notes_table="forecast_notes"), NOW)
 
     assert [n.tags for n in read.notes] == [tags]
-    assert read.invalid == [] and read.warnings == []
+    assert read.invalid == [] and read.issues == []
 
 
 @pytest.mark.parametrize("failing, settings, where", [
@@ -3103,7 +3128,8 @@ def test_unreadable_notes_table_warning_names_its_database(failing, settings, wh
     read = plugin._read_table_notes(local, make_request(notes_table="forecast_notes", **settings), NOW)
 
     assert read.notes == []
-    assert read.warnings == [f"cannot read notes table 'forecast_notes' in {where}: RuntimeError"]
+    message = f"cannot read notes table 'forecast_notes' in {where}: RuntimeError"
+    assert read.issues == [("table_unreadable", message, None)]
 
 
 def test_table_rows_are_read_up_to_the_span_end_and_cancelled_ones_are_not():
@@ -3113,7 +3139,25 @@ def test_table_rows_are_read_up_to_the_span_end_and_cancelled_ones_are_not():
     read = plugin._read_table_notes(local, make_request(notes_table="forecast_notes"), plugin._exact_time_ns("2027-01-15T12:00:00Z"))
 
     assert [n.time_ns for n in read.notes] == [plugin._exact_time_ns("2027-01-15T02:00:00Z")]
-    assert read.invalid == [] and read.warnings == []
+    assert read.invalid == [] and read.issues == []
+
+
+def test_the_key_of_an_invalid_row_holds_strings():
+    rows = [table_note(direction="sideways", field=5, source_measurement=2.5)]
+    local = FakeLocal(history(), notes=rows, notes_schema={"field": "Int64", "source_measurement": "Float64"})
+
+    key = plugin._read_table_notes(local, make_request(notes_table="forecast_notes"), NOW).invalid[0].identity
+
+    assert (key["field"], key["source_measurement"], key["source_database"]) == ("5", "2.5", None)
+
+
+def test_a_table_past_the_row_cap_reports_too_many_notes(monkeypatch):
+    monkeypatch.setattr(plugin, "MAX_TABLE_NOTES", 1)
+    local = FakeLocal(history(), notes=[table_note(), table_note(time="2027-01-15T03:00:00Z")])
+
+    read = plugin._read_table_notes(local, make_request(notes_table="forecast_notes"), NOW)
+
+    assert len(read.notes) == 1 and [issue.code for issue in read.issues] == ["too_many_notes"]
 
 
 @pytest.mark.parametrize("note_fields, series_tags, settings, applies", [
@@ -3534,8 +3578,8 @@ def test_contradicting_table_notes_are_both_skipped(first, second, values):
                                   make_request(notes_table="forecast_notes"), note_ctx(values))
 
     assert result.applied == []
-    assert len(result.invalid) == 2
-    assert all("contradicts" in reason for _, reason in result.invalid)
+    assert [n.code for n in result.invalid] == ["contradiction"] * 2
+    assert all("contradicts" in n.reason for n in result.invalid)
 
 
 @pytest.mark.parametrize("first, second", [
@@ -3570,8 +3614,8 @@ def test_peak_and_trough_on_the_same_steps_contradict_and_the_other_cycles_are_r
 
     assert [(n, s.sentence) for n, s in result.applied] == [
         (notes[2], "a regular cycle, repeating every 24 steps, peaking 21 and 45 steps into the forecast window.")]
-    assert [n for n, _ in result.invalid] == notes[:2]
-    assert all("contradicts" in reason for _, reason in result.invalid)
+    assert [n.note for n in result.invalid] == notes[:2]
+    assert all("contradicts" in n.reason for n in result.invalid)
 
 
 def test_each_note_goes_where_its_source_says():
@@ -3591,9 +3635,11 @@ def test_each_note_goes_where_its_source_says():
     result = plugin._series_notes(notes, series, "cpu", req, note_ctx())
 
     assert [n for n, _ in result.applied] == notes[:1]
-    assert [(n, reason.split(":")[0]) for n, reason in result.invalid] == [(notes[1], "direction")]
-    assert [(n, reason.split(":")[0]) for n, reason in result.skipped] == [
-        (notes[2], "value"), (notes[7], "outside the history and the forecast")]
+    assert [(n, code, reason.split(":")[0]) for n, code, reason in result.invalid] == [
+        (notes[1], "invalid", "direction")]
+    assert [(n, code, reason.split(":")[0]) for n, code, reason in result.skipped] == [
+        (notes[2], "not_applicable", "value"),
+        (notes[7], "outside_window", "outside the history and the forecast")]
     assert result.unknown_database == 1
     body = plugin._parse_note(dict(kind="shift", direction="up", value=90, time=at(9)), "body")
     with pytest.raises(plugin.ForecastError, match=r"^note \{'time': .+\} for usage \{'host': 'web-1'\}: direction"):
@@ -3609,7 +3655,8 @@ def test_a_series_with_too_little_history_skips_every_note():
                                   make_request(notes_table="forecast_notes"), ctx)
 
     assert (result.applied, result.invalid) == ([], [])
-    assert [reason for _, reason in result.skipped] == ["too little history: fewer than 8 observed points"] * 2
+    assert [(n.code, n.reason) for n in result.skipped] == [
+        ("too_little_history", "too little history: fewer than 8 observed points")] * 2
 
 
 # ---------------------------------------------------------------------------
@@ -3690,7 +3737,11 @@ def test_table_note_reaches_the_model_the_response_and_the_rows(hub):
 
     call = hub.pipeline.noted_calls[0]
     assert call.text.items["000000"].statements[0].sentence.startswith("a temporary positive level shift")
-    assert body["results"][0]["notes"] == {"applied": [{"time": at(8), "kind": "shift", "direction": "up"}], "skipped": []}
+    key = {"time_ns": str(plugin._exact_time_ns(at(8))), "source_database": None, "source_measurement": None,
+           "field": None, "kind": "shift", "direction": "up", "tags": {}}
+    assert body["results"][0]["notes"] == {
+        "applied": [{"time": at(8), "kind": "shift", "direction": "up", "note": key}], "skipped": []}
+    assert "notes_issues" not in body
     assert {row.fields["notes"] for row in local.written} == {1}
 
 
@@ -3706,25 +3757,26 @@ def test_series_without_notes_keep_the_plain_call(hub):
 
 
 WITHOUT_TEXT = [
-    (FakePipeline, {"horizon_steps": 48}, "Chronos-3"),
-    (FakeChronos3, {"horizon_steps": 1025, "max_forecast_points": 2000}, "1024"),
+    (FakePipeline, {"horizon_steps": 48}, "Chronos-3", "model_not_supported"),
+    (FakeChronos3, {"horizon_steps": 1025, "max_forecast_points": 2000}, "1024", "horizon_too_long"),
 ]
 
 
-@pytest.mark.parametrize("pipeline, keys, fragment", WITHOUT_TEXT)
-def test_table_notes_without_text_support_are_dropped_with_a_warning(pipeline, keys, fragment, hub):
+@pytest.mark.parametrize("pipeline, keys, fragment, code", WITHOUT_TEXT)
+def test_table_notes_without_text_support_are_dropped_with_a_warning(pipeline, keys, fragment, code, hub):
     hub.pipeline = pipeline()
     local = noted_local([table_note(time=at(8), end_time=at(24), host=None)])
 
     body = answered(forecast(local, notes_table="forecast_notes", **keys))
 
     assert fragment in body["notes_warnings"][0]
+    assert body["notes_issues"] == [{"code": code, "message": body["notes_warnings"][0], "note": None}]
     assert body["results"][0]["notes"] == {"applied": [], "skipped": []}
     assert not local.sent('FROM "forecast_notes"')
 
 
-@pytest.mark.parametrize("pipeline, keys, fragment", WITHOUT_TEXT)
-def test_body_notes_without_text_support_are_a_bad_request(pipeline, keys, fragment, hub):
+@pytest.mark.parametrize("pipeline, keys, fragment, _code", WITHOUT_TEXT)
+def test_body_notes_without_text_support_are_a_bad_request(pipeline, keys, fragment, _code, hub):
     hub.pipeline = pipeline()
 
     message = refused(forecast(noted_local([]), notes=[note(time=at(8), end_time=at(24), host=None)], **keys))
@@ -3739,6 +3791,8 @@ def test_qwen_failure_drops_table_notes_and_fails_body_notes(hub):
 
     body = answered(forecast(noted_local([raw]), notes_table="forecast_notes", horizon_steps=48))
     assert "offline" in body["notes_warnings"][0] and hub.pipeline.noted_calls == []
+    codes = [item["code"] for item in body["notes_issues"] + body["results"][0]["notes"]["skipped"]]
+    assert codes == ["notes_model_failed"] * 2
     failed(forecast(noted_local([]), notes=[note(time=at(8), end_time=at(24), host=None)], horizon_steps=48),
            "model_unavailable", 503)
 
@@ -3803,15 +3857,22 @@ def test_invalid_table_notes_are_reported_one_by_one_up_to_the_cap(hub):
     hub.pipeline = FakeChronos3()
     unparsable = [table_note(time=at(k), direction="sideways") for k in range(25)]
     against_data = [table_note(time=at(30 + k), end_time=None, value=900) for k in range(3)]
-    local = noted_local(unparsable + against_data)
+    other_database = [table_note(time=at(40), end_time=None, source_database="db1")]
+    local = noted_local(unparsable + against_data + other_database)
 
     body = answered(forecast(local, notes_table="forecast_notes", horizon_steps=48))
 
     warnings = body["notes_warnings"]
-    assert len(warnings) == 21 and warnings[-1] == "and 5 more invalid notes in 'forecast_notes'"
+    assert len(warnings) == 22 and warnings[-1] == "and 5 more invalid notes in 'forecast_notes'"
     logged = [text for text in local.messages("warn") if "notes:" in text]
-    assert len(logged) == 21 and logged[-1].endswith("notes: and 8 more invalid notes in 'forecast_notes'")
-    assert len(body["results"][0]["notes"]["skipped"]) == 3
+    assert len(logged) == 22 and logged[-1].endswith("notes: and 8 more invalid notes in 'forecast_notes'")
+    assert [s["code"] for s in body["results"][0]["notes"]["skipped"]] == ["invalid"] * 3
+    issues = body["notes_issues"]
+    assert [issue["code"] for issue in issues] == ["source_database_missing"] + ["invalid_note"] * 25
+    assert [issue["message"] for issue in issues[:21]] == warnings[:21]
+    assert {"time_ns": str(plugin._exact_time_ns(at(0))), "source_database": None, "source_measurement": None,
+            "field": None, "kind": "shift", "direction": "sideways", "tags": {"host": "web-1"}} in [
+        issue["note"] for issue in issues]
 
 
 def test_notes_field_is_written_only_with_notes_on(hub):

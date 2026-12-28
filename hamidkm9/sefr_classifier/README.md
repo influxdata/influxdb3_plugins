@@ -33,12 +33,12 @@ This metadata enables the [InfluxDB 3 Explorer](https://docs.influxdata.com/infl
 
 ### Data write trigger parameters (prediction)
 
-| Parameter      | Type    | Default                             | Description                                                     |
-|----------------|---------|-------------------------------------|-----------------------------------------------------------------|
-| `model_name`   | string  | required                            | Model to predict with, as trained by the scheduled trigger      |
-| `target_table` | string  | `<source table>_predictions`        | Table to write predictions to                                   |
-| `tags`         | string  | all tag columns of the source table | Space-separated columns to copy from each row to its prediction |
-| `dry_run`      | boolean | `false`                             | If `true`, logs predictions without writing them                |
+| Parameter      | Type    | Default                             | Description                                                                                    |
+|----------------|---------|-------------------------------------|------------------------------------------------------------------------------------------------|
+| `model_name`   | string  | required                            | Model to predict with, as trained by the scheduled trigger                                     |
+| `target_table` | string  | `<source table>_predictions`        | Table to write predictions to; it must not start with `#` or contain a backslash or line break |
+| `tags`         | string  | all tag columns of the source table | Space-separated columns to copy from each row to its prediction                                |
+| `dry_run`      | boolean | `false`                             | If `true`, logs predictions without writing them                                               |
 
 ## Data requirements
 
@@ -46,8 +46,8 @@ This metadata enables the [InfluxDB 3 Explorer](https://docs.influxdata.com/infl
 - Feature columns must be numeric fields (integer or float), each named once, and different from the label.
   The plugin checks this against the table schema before training and names the column that does not fit.
 - Rows with a missing feature are skipped, both in training and in prediction.
-- The label can be a tag or a field.
-  Predictions are always written as a string field.
+- The label can be a tag or a field, for example a string, an integer or a boolean.
+  Predictions are always written as a string field, so a boolean label is predicted as `true` or `false`.
 - The scheduled trigger and the write trigger must run in the same database, because the model is stored in that database.
 
 ## How it works
@@ -55,6 +55,8 @@ This metadata enables the [InfluxDB 3 Explorer](https://docs.influxdata.com/infl
 SEFR scales every feature to the 0 to 1 range seen in training.
 For each class, it compares the average of each feature in that class with the average in all other rows.
 The weight is `(p - n) / (p + n)`, so it always lies between -1 and 1, and the threshold sits between the two groups' average scores.
+A feature that is constant in the window says nothing about the classes, so it gets weight 0, and the training log names it.
+Otherwise its weight would come from rounding errors, and a later change of its value, such as a new setpoint, could outweigh all other features.
 With more than two classes there is one weight vector per class, and the class with the highest score wins.
 
 The model only needs the count, sum, minimum and maximum of each feature per class.
@@ -63,9 +65,19 @@ The plugin gets these from a single `GROUP BY` query, so the training rows are n
 ### Accuracy
 
 The accuracy in the log and in `sefr_models` is measured on rows the model has not seen.
-The plugin trains a second model on the older 80% of the window and scores it on the newest 20%, reading at most 10,000 of those rows.
+The plugin trains a second model on the older 80% of the window and scores it on the newest 20%, using a random sample of at most 10,000 of those rows.
 The model it stores is still trained on the whole window.
-If the newest 20% is empty, or the older part has fewer than two classes, no accuracy is reported.
+
+If the newest 20% is empty, or the older part has fewer than two classes, no accuracy is reported and the `sefr_models` row has no `holdout_accuracy` value.
+Until a run has measured one, the table has no `holdout_accuracy` column at all, so a query that names it fails.
+Rows written without a timestamp get the time of the write, so write historical training data with its own timestamps, as in Example 1.
+
+### Prediction tags
+
+Each prediction gets a `model_name` tag with the model that made it, so write triggers with different models can share a target table without overwriting each other.
+If `target_table` is set, each prediction also gets a `source_table` tag, because rows from several source tables can then end up in one table.
+The source row's own tags are copied too: all tag columns by default, or the ones listed in `tags`.
+A source column with the name of a tag the plugin sets is not copied, and `tags` cannot list `model_name` or `source_table`.
 
 ### Where the model is stored
 
@@ -91,7 +103,13 @@ New classes are added to the model and logged.
      --plugin-dir ~/.plugins
    ```
 
-2. No extra Python packages are needed.
+2. Create the database the examples use:
+
+   ```bash
+   influxdb3 create database factory
+   ```
+
+3. No extra Python packages are needed.
 
 ## Trigger setup
 
@@ -125,20 +143,38 @@ influxdb3 create trigger \
 
 ### Example 1: Learn pump states and label new readings
 
-This example trains on 300 readings from the last seven days, labelled `idle`, `run` or `fault`.
+This example trains on 300 readings from the last six days, labelled `idle`, `run` or `fault`.
 Then it labels three new readings that have no label and were written at the same time.
 
-```bash
-# Labelled training data (the state tag is the label)
-influxdb3 write \
-  --database factory \
-  "pump,machine=p0,state=idle vibration=0.21,temperature=29.8,current=0.4"
-# ...and so on, 100 rows per state
+The training rows need timestamps spread over the window, because the accuracy is measured on the newest 20% of it.
+This script writes one reading every 28.8 minutes, going back from now:
 
-# After the scheduled trigger has run, check the model
+```bash
+# Labelled training data (the state tag is the label), 100 rows per state
+python3 - > pump_train.lp <<'EOF'
+import random
+import time
+
+random.seed(1)
+now = int(time.time())
+centers = {"idle": (0.2, 30.0, 0.5), "run": (2.0, 55.0, 8.0), "fault": (6.0, 78.0, 12.5)}
+for i in range(300):
+    state = ["idle", "run", "fault"][i % 3]
+    vibration, temperature, current = centers[state]
+    print(
+        f"pump,machine=p{i % 5},state={state} "
+        f"vibration={abs(random.gauss(vibration, 1.2)):.2f},"
+        f"temperature={random.gauss(temperature, 10):.1f},"
+        f"current={abs(random.gauss(current, 3)):.1f} "
+        f"{now - i * 1728}"
+    )
+EOF
+influxdb3 write --database factory --precision s --file pump_train.lp
+
+# After the scheduled trigger has run, check the newest model
 influxdb3 query \
   --database factory \
-  "SELECT model, samples, classes, holdout_rows, holdout_accuracy FROM sefr_models"
+  "SELECT model, samples, classes, holdout_rows, round(holdout_accuracy, 3) AS holdout_accuracy FROM sefr_models ORDER BY time DESC LIMIT 1"
 
 # New readings without a label, written together so they share a timestamp
 influxdb3 write \
@@ -150,7 +186,7 @@ pump,machine=p3 vibration=6.3,temperature=77.0,current=12.4"
 # Read the predictions
 influxdb3 query \
   --database factory \
-  "SELECT machine, predicted, round(score, 3) AS score FROM pump_predictions ORDER BY machine"
+  "SELECT machine, model_name, predicted, round(score, 3) AS score FROM pump_predictions ORDER BY machine"
 ```
 
 ### Expected output
@@ -160,20 +196,24 @@ The model:
 ```text
 model      | samples | classes | holdout_rows | holdout_accuracy
 -----------|---------|---------|--------------|-----------------
-pump_state | 300     | 3       | 60           | 0.917
+pump_state | 300     | 3       | 70           | 0.971
 ```
+
+The 70 held-out rows are the readings of the last 1.4 days, the newest 20% of the seven-day window.
+If the trigger runs a while after the write, a few of them have moved into the older part, so your count can be slightly lower.
 
 The predictions:
 
 ```text
-machine | predicted | score
---------|-----------|------
-p1      | idle      | 0.28
-p2      | run       | 0.009
-p3      | fault     | 0.184
+machine | model_name | predicted | score
+--------|------------|-----------|------
+p1      | pump_state | idle      | 0.284
+p2      | pump_state | run       | 0.009
+p3      | pump_state | fault     | 0.199
 ```
 
 The `machine` tag is copied to each prediction, so readings from different machines with the same timestamp stay separate.
+The `model_name` tag keeps them apart from the predictions of other models in the same table.
 The score is the winning class's `w . x - b`.
 A score near zero, like `p2` here, means the reading sits close to the boundary between classes.
 
@@ -206,7 +246,7 @@ Checks the columns against the table schema, reads the per-class statistics of t
 
 #### `process_writes(influxdb3_local, table_batches, args)`
 
-Loads the newest model from `sefr_models` (cached for 60 seconds) and writes one prediction per new row.
+Loads the newest model from `sefr_models` (cached for 60 seconds) and writes one prediction per new row, tagged as described in [Prediction tags](#prediction-tags).
 Each table batch is handled on its own, so an error in one batch is logged and the others are still written.
 It never reads its own output: tables named `sefr_models` or ending in `_predictions` are skipped, so an `all_tables` trigger does not feed itself.
 
@@ -227,6 +267,16 @@ Check that `model_name` is the same in both triggers and that both triggers use 
 
 **Solution**: The window holds only one class, or the `label` column is empty.
 Widen `window` or check the label name.
+
+#### Issue: "no held-out accuracy (the older four fifths of the window have fewer than two classes; ...)"
+
+**Solution**: The training rows probably all have the time they were written, so they all fall in the newest 20% of the window.
+Write historical rows with their own timestamps, as in Example 1, or wait until the window has filled with labelled rows.
+
+#### Issue: "invalid target table '#preds'"
+
+**Solution**: In line protocol, a line that starts with `#` is a comment and a backslash escapes the next character, so such a table name would not be stored as written.
+Choose a name without them.
 
 #### Issue: "feature 'machine' of 'pump' is a tag, not a numeric field"
 
@@ -255,7 +305,7 @@ influxdb3 query \
 
 ### Performance considerations
 
-- Training runs one aggregate query in the database and reads at most 10,000 rows back to measure the accuracy, so memory use does not depend on the size of the window.
+- Training runs one aggregate query in the database and reads a random sample of at most 10,000 rows back to measure the accuracy, so memory use does not depend on the size of the window.
 - Prediction is one short dot product per class for each new row.
 - SEFR is a linear model.
   If your classes cannot be separated by a straight boundary, add features that can, such as a rolling mean or a frequency band.

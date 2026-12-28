@@ -55,13 +55,13 @@
         {
             "name": "target_table",
             "example": "machine_state_predictions",
-            "description": "Table to write predictions to. Defaults to <source table>_predictions.",
+            "description": "Table to write predictions to. Defaults to <source table>_predictions. If set, each prediction also gets a source_table tag.",
             "required": false
         },
         {
             "name": "tags",
             "example": "machine site",
-            "description": "Space-separated columns to copy from each row to its prediction as tags. Defaults to all tag columns of the source table.",
+            "description": "Space-separated columns to copy from each row to its prediction as tags. Defaults to all tag columns of the source table. Each prediction also gets a model_name tag.",
             "required": false
         },
         {
@@ -92,6 +92,11 @@ HOLDOUT_ROWS = 10_000
 TAG_TYPE = "Dictionary(Int32, Utf8)"
 NUMERIC_TYPES = ("Int64", "UInt64", "Float64")
 
+# Tags the write trigger sets itself, so that predictions of different models, or
+# of different source tables in one target table, do not overwrite each other.
+MODEL_TAG = "model_name"
+SOURCE_TAG = "source_table"
+
 _NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_.\-]*$")
 _WINDOW = re.compile(r"^(\d+)\s*(s|m|h|d|w)$")
 _SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
@@ -105,7 +110,8 @@ _SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
 # weighted by the size of the other group. Because the score is linear, the mean
 # scores are the scores of the mean vectors, so the whole model comes from
 # per-class counts, sums, minimums and maximums. The plugin gets those from one
-# GROUP BY query and never loads the training rows.
+# GROUP BY query and never loads the training rows. A feature that is constant in
+# the window says nothing about the classes, so its weight is 0.
 
 
 def empty_stats(d: int) -> dict:
@@ -164,16 +170,26 @@ def model_from_stats(stats: dict, features: list) -> dict:
     lo = [min(stats[c]["min"][j] for c in classes) for j in range(d)]
     hi = [max(stats[c]["max"][j] for c in classes) for j in range(d)]
     n_total = sum(counts.values())
-    span = [h - m if h > m else 1.0 for m, h in zip(lo, hi)]
+    varies = [h > m for m, h in zip(lo, hi)]
+    span = [h - m if v else 1.0 for m, h, v in zip(lo, hi, varies)]
     total_sum = [sum(sums[c][j] for c in classes) for j in range(d)]
+
+    def scaled(total: float, count: int, j: int) -> float:
+        # Rounding can put a mean a hair outside [min, max], so clip it back. A
+        # constant feature is 0, which gives it weight 0: its weight would otherwise
+        # come from rounding errors, and a later change of its value would outweigh
+        # every other feature.
+        return (
+            min(max((total / count - lo[j]) / span[j], 0.0), 1.0) if varies[j] else 0.0
+        )
 
     # Two classes need one weight vector, scored for the second class.
     heads = classes[1:] if len(classes) == 2 else classes
     weights, bias = [], []
     for c in heads:
         n_pos, n_neg = counts[c], n_total - counts[c]
-        p = [(sums[c][j] / n_pos - lo[j]) / span[j] for j in range(d)]
-        n = [((total_sum[j] - sums[c][j]) / n_neg - lo[j]) / span[j] for j in range(d)]
+        p = [scaled(sums[c][j], n_pos, j) for j in range(d)]
+        n = [scaled(total_sum[j] - sums[c][j], n_neg, j) for j in range(d)]
         w = [(pj - nj) / (pj + nj) if pj + nj > 0 else 0.0 for pj, nj in zip(p, n)]
         pos_score = sum(wj * pj for wj, pj in zip(w, p))
         neg_score = sum(wj * nj for wj, nj in zip(w, n))
@@ -188,6 +204,7 @@ def model_from_stats(stats: dict, features: list) -> dict:
         "min": lo,
         "range": span,
         "samples": n_total,
+        "constant": [f for f, v in zip(features, varies) if not v],
     }
 
 
@@ -264,7 +281,7 @@ def table_schema(influxdb3_local, table: str) -> dict:
     """Returns {column: data type} for a table of the trigger's database."""
     rows = influxdb3_local.query(
         "SELECT column_name, data_type FROM information_schema.columns "
-        "WHERE table_name = $table",
+        "WHERE table_schema = 'iox' AND table_name = $table",
         {"table": table},
     )
     return {r["column_name"]: r["data_type"] for r in rows}
@@ -297,7 +314,12 @@ def class_stats(influxdb3_local, table, features, label, start, split) -> tuple:
     """
     parts = []
     for j, f in enumerate(features):
-        parts += [f'sum("{f}") AS s{j}', f'min("{f}") AS lo{j}', f'max("{f}") AS hi{j}']
+        # A sum of an Int64 or UInt64 column can overflow without an error.
+        parts += [
+            f'sum(CAST("{f}" AS DOUBLE)) AS s{j}',
+            f'min("{f}") AS lo{j}',
+            f'max("{f}") AS hi{j}',
+        ]
     not_null = "".join(f' AND "{f}" IS NOT NULL' for f in features)
     query = (
         f'SELECT CAST("{label}" AS VARCHAR) AS label, '
@@ -377,23 +399,36 @@ def train(influxdb3_local, args: dict, task_id: str) -> None:
     # score the newest part. The stored model is trained on the whole window.
     holdout, scored = None, 0
     if len(older) >= 2 and recent:
-        columns = ", ".join(f'"{c}"' for c in [*features, label])
+        columns = ", ".join(f'"{f}"' for f in features)
         not_null = "".join(f' AND "{f}" IS NOT NULL' for f in features)
+        # The label is cast as in training, so that a boolean label compares as
+        # true/false on both sides. The engine returns rows series by series, so
+        # the sample is drawn at random rather than taken from the first series.
         rows = influxdb3_local.query(
-            f'SELECT {columns} FROM "{table}" WHERE time >= {split} '
-            f'AND "{label}" IS NOT NULL{not_null} LIMIT {HOLDOUT_ROWS}'
+            f'SELECT {columns}, CAST("{label}" AS VARCHAR) AS "{label}" '
+            f'FROM "{table}" WHERE time >= {split} AND "{label}" IS NOT NULL{not_null} '
+            f"ORDER BY random() LIMIT {HOLDOUT_ROWS}"
         )
         holdout, scored = accuracy(model_from_stats(older, features), rows, label)
-    measured = (
-        f"accuracy {holdout:.3f} on {scored} held-out rows"
-        if holdout is not None
-        else "no held-out accuracy (the newest fifth of the window or the rest of it "
-        "is missing a class)"
-    )
+    if holdout is not None:
+        measured = f"accuracy {holdout:.3f} on {scored} held-out rows"
+    elif not recent:
+        measured = "no held-out accuracy (the newest fifth of the window has no rows)"
+    else:
+        measured = (
+            "no held-out accuracy (the older four fifths of the window have fewer "
+            "than two classes; rows written without a timestamp all get the time "
+            "of the write)"
+        )
     influxdb3_local.info(
         f"[{task_id}] Trained {model_name} on {model['samples']} rows, "
         f"classes {', '.join(model['classes'])}, {measured}"
     )
+    if model["constant"]:
+        influxdb3_local.info(
+            f"[{task_id}] Features {model['constant']} are constant in the window "
+            "and get weight 0"
+        )
 
     previous = latest_model(influxdb3_local, model_name)
     if previous is not None:
@@ -432,6 +467,16 @@ def train(influxdb3_local, args: dict, task_id: str) -> None:
         influxdb3_local.error(f"[{task_id}] Could not store {model_name}: {e}")
 
 
+def check_target(name: str) -> str:
+    """Rejects table names that line protocol would not store as written."""
+    if name.startswith("#") or any(c in name for c in "\\\n\r"):
+        raise ValueError(
+            f"invalid target table {name!r}: it must not start with # or contain "
+            "a backslash or a line break"
+        )
+    return name
+
+
 def cached(influxdb3_local, key: str, load):
     """Returns the trigger-cached value for key, calling load() when it expired."""
     value = influxdb3_local.cache.get(key)
@@ -463,6 +508,15 @@ def predict(influxdb3_local, table_batches: list, args: dict, task_id: str) -> N
         return
     try:
         tags = parse_names(args.get("tags"), "tag") if args.get("tags") else None
+        if tags and {MODEL_TAG, SOURCE_TAG} & set(tags):
+            raise ValueError(f"tags cannot include {MODEL_TAG} or {SOURCE_TAG}")
+        target_table = args.get("target_table") or None
+        if target_table:
+            check_target(target_table)
+    except ValueError as e:
+        influxdb3_local.error(f"[{task_id}] {e}")
+        return
+    try:
         model = cached(
             influxdb3_local,
             f"model:{model_name}",
@@ -479,13 +533,19 @@ def predict(influxdb3_local, table_batches: list, args: dict, task_id: str) -> N
     written = 0
     for batch in table_batches:
         source = batch["table_name"]
-        target = args.get("target_table") or f"{source}_predictions"
+        target = target_table or f"{source}_predictions"
         # Never predict on our own output, or an all_tables trigger would feed itself.
         if source in (target, MODEL_TABLE) or source.endswith("_predictions"):
             continue
+        # Several source tables can share one target table, so their predictions
+        # need a tag that tells them apart.
+        own_tags = {MODEL_TAG: model_name}
+        if target_table:
+            own_tags[SOURCE_TAG] = source
         try:
+            check_target(target)
             written += predict_batch(
-                influxdb3_local, model, batch, target, tags, dry_run, task_id
+                influxdb3_local, model, batch, target, tags, own_tags, dry_run, task_id
             )
         except Exception as e:
             influxdb3_local.error(
@@ -495,7 +555,9 @@ def predict(influxdb3_local, table_batches: list, args: dict, task_id: str) -> N
         influxdb3_local.info(f"[{task_id}] Wrote {written} predictions")
 
 
-def predict_batch(influxdb3_local, model, batch, target, tags, dry_run, task_id) -> int:
+def predict_batch(
+    influxdb3_local, model, batch, target, tags, own_tags, dry_run, task_id
+) -> int:
     source = batch["table_name"]
     if tags is None:
         tags = cached(
@@ -503,6 +565,8 @@ def predict_batch(influxdb3_local, model, batch, target, tags, dry_run, task_id)
             f"tags:{source}",
             lambda: tag_columns(influxdb3_local, source),
         )
+        # A source column with the name of one of our own tags is not copied.
+        tags = [tag for tag in tags if tag not in own_tags]
     lines = []
     for row in batch["rows"]:
         x = feature_vector(row, model["features"])
@@ -516,6 +580,8 @@ def predict_batch(influxdb3_local, model, batch, target, tags, dry_run, task_id)
         for tag in tags:
             if row.get(tag) not in (None, ""):
                 line.tag(tag, str(row[tag]))
+        for tag, value in own_tags.items():
+            line.tag(tag, value)
         line.string_field("predicted", predicted).float64_field("score", score)
         if "time" in row:
             line.time_ns(row["time"])

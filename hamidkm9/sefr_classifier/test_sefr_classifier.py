@@ -57,6 +57,15 @@ class FakeLineBuilder:
         return f"{self.measurement} {self.fields}"
 
 
+def sql_string(value):
+    """CAST(value AS VARCHAR) as the engine does it: booleans become true/false."""
+    return str(value).lower() if isinstance(value, bool) else str(value)
+
+
+def cast_label(rows, label):
+    return [{**r, label: sql_string(r[label])} if label in r else r for r in rows]
+
+
 class FakeInflux:
     """Answers the plugin's queries from in-memory rows.
 
@@ -91,9 +100,12 @@ class FakeInflux:
             found = [m for name, m in self.models if name == params["model"]]
             return [{"model_json": json.dumps(found[-1])}] if found else []
         features, label = self.query_columns
+        rows = self.rows
+        if f'CAST("{label}" AS VARCHAR)' in sql:
+            rows = cast_label(rows, label)
         if "GROUP BY" in sql:
-            older = [r for i, r in enumerate(self.rows) if i not in self.recent]
-            newer = [r for i, r in enumerate(self.rows) if i in self.recent]
+            older = [r for i, r in enumerate(rows) if i not in self.recent]
+            newer = [r for i, r in enumerate(rows) if i in self.recent]
             out = []
             for flag, part in ((0, older), (1, newer)):
                 for c, s in plugin.stats_from_rows(part, features, label).items():
@@ -104,7 +116,7 @@ class FakeInflux:
                         row[f"hi{j}"] = s["max"][j]
                     out.append(row)
             return out
-        return [r for i, r in enumerate(self.rows) if i in self.recent]
+        return [r for i, r in enumerate(rows) if i in self.recent]
 
     def write_sync(self, line, no_sync=False):
         if self.fail_writes:
@@ -204,6 +216,33 @@ def test_rows_with_missing_values_are_skipped():
     assert plugin.train_sefr(rows, ["a", "b"], "state")["samples"] == 4
 
 
+def test_a_constant_feature_gets_weight_zero():
+    # 0.1 has no exact binary form, so its mean is not exactly its minimum, and
+    # without the special case the weight of b came from rounding errors.
+    rows = [{**r, "b": 0.1} for r in HAND_ROWS * 3]
+    model = plugin.train_sefr(rows, ["a", "b"], "state")
+    assert model["weights"] == [[1.0, 0.0]]
+    assert model["constant"] == ["b"]
+    # A later change of the constant feature does not move the score.
+    assert plugin.predict_sefr(model, [4.0, 0.1]) == plugin.predict_sefr(
+        model, [4.0, 55.0]
+    )
+
+    influx = FakeInflux(rows, (), PUMP_SCHEMA)
+    influx.query_columns = (["a", "b"], "state")
+    plugin.process_scheduled_call(influx, None, TRAIN_ARGS)
+    assert "Features ['b'] are constant" in influx.logs[-1][1]
+
+
+def test_weights_stay_between_minus_one_and_one():
+    # The mean of three 0.7s rounds to just below 0.7, the minimum of the feature.
+    rows = [{"a": 0.7, "s": "low"}] * 3 + [
+        {"a": 0.9, "s": "high"},
+        {"a": 0.8, "s": "high"},
+    ]
+    assert plugin.train_sefr(rows, ["a"], "s")["weights"] == [[-1.0]]
+
+
 def test_one_class_is_rejected():
     with pytest.raises(ValueError):
         plugin.train_sefr(HAND_ROWS[:2], ["a", "b"], "state")
@@ -214,7 +253,12 @@ def test_training_uses_one_aggregate_query_and_stores_the_model():
     plugin.process_scheduled_call(influx, None, TRAIN_ARGS)
 
     sql = next(q for q, _ in influx.queries if "GROUP BY" in q)
-    assert 'FROM "pump"' in sql and 'sum("a")' in sql and 'max("b")' in sql
+    assert 'FROM "pump"' in sql and 'max("b")' in sql
+    # Sums of integer columns must not overflow.
+    assert 'sum(CAST("a" AS DOUBLE))' in sql and 'sum(CAST("b" AS DOUBLE))' in sql
+    # The schema lookup must not pick up system tables.
+    schema_sql = next(q for q, _ in influx.queries if "information_schema" in q)
+    assert "table_schema = 'iox'" in schema_sql
     [line] = influx.written
     assert line.measurement == "sefr_models" and line.tags == {"model": "pump"}
     model = json.loads(line.fields["model_json"])
@@ -236,6 +280,34 @@ def test_accuracy_is_measured_on_held_out_rows():
     assert "accuracy 0.500 on 2 held-out rows" in influx.logs[0][1]
     # The stored model still learns from every row, the held-out ones included.
     assert json.loads(line.fields["model_json"])["samples"] == 14
+
+
+def test_held_out_rows_are_a_random_sample():
+    influx = pump(HAND_ROWS * 2, recent={4, 5, 6, 7})
+    plugin.process_scheduled_call(influx, None, TRAIN_ARGS)
+    [sql] = [q for q, _ in influx.queries if "LIMIT" in q and "GROUP BY" not in q]
+    assert sql.endswith(f"ORDER BY random() LIMIT {plugin.HOLDOUT_ROWS}")
+
+
+def test_a_boolean_label_is_scored_like_in_training():
+    rows = [{**r, "state": r["state"] == "on"} for r in HAND_ROWS * 2]
+    influx = FakeInflux(
+        rows, {4, 5, 6, 7}, {"pump": {**PUMP_SCHEMA["pump"], "state": "Boolean"}}
+    )
+    influx.query_columns = (["a", "b"], "state")
+    plugin.process_scheduled_call(influx, None, TRAIN_ARGS)
+
+    [line] = influx.written
+    assert json.loads(line.fields["model_json"])["classes"] == ["false", "true"]
+    assert line.fields["holdout_accuracy"] == 1.0
+
+
+def test_no_held_out_accuracy_when_every_row_is_recent():
+    influx = pump(recent={0, 1, 2, 3})
+    plugin.process_scheduled_call(influx, None, TRAIN_ARGS)
+    [line] = influx.written
+    assert line.fields["holdout_rows"] == 0 and "holdout_accuracy" not in line.fields
+    assert "without a timestamp" in influx.logs[0][1]
 
 
 def test_no_held_out_accuracy_without_recent_rows():
@@ -329,8 +401,8 @@ def test_writes_get_predictions_with_the_source_tags():
     assert [
         (w.measurement, w.tags, w.fields["predicted"], w.time) for w in influx.written
     ] == [
-        ("pump_predictions", {"machine": "p1"}, "on", 123),
-        ("pump_predictions", {"machine": "p2"}, "off", 124),
+        ("pump_predictions", {"machine": "p1", "model_name": "pump"}, "on", 123),
+        ("pump_predictions", {"machine": "p2", "model_name": "pump"}, "off", 124),
     ]
 
 
@@ -342,7 +414,67 @@ def test_the_tags_argument_overrides_the_default():
         [{"table_name": "pump", "rows": rows}],
         {"model_name": "pump", "tags": "note"},
     )
-    assert influx.written[0].tags == {"note": "x"}
+    assert influx.written[0].tags == {"note": "x", "model_name": "pump"}
+
+
+def test_predictions_of_different_models_and_sources_stay_apart():
+    model = plugin.train_sefr(HAND_ROWS, ["a", "b"], "state")
+    influx = pump(models=[("pump", model), ("pump_v2", model)])
+    rows = [{"a": 4.0, "b": 15.0, "machine": "p1", "time": 1}]
+    batches = [
+        {"table_name": "pump", "rows": rows},
+        {"table_name": "fan", "rows": rows},
+    ]
+    influx.schema["fan"] = PUMP_SCHEMA["pump"]
+    for name in ("pump", "pump_v2"):
+        plugin.process_writes(
+            influx, batches, {"model_name": name, "target_table": "states"}
+        )
+
+    keys = {
+        (w.measurement, tuple(sorted(w.tags.items())), w.time) for w in influx.written
+    }
+    assert len(influx.written) == len(keys) == 4
+    assert {w.tags["source_table"] for w in influx.written} == {"pump", "fan"}
+    assert {w.tags["model_name"] for w in influx.written} == {"pump", "pump_v2"}
+
+
+def test_a_source_tag_is_only_added_with_a_shared_target_table():
+    influx = model_influx()
+    batches = [{"table_name": "pump", "rows": [{"a": 4.0, "b": 15.0}]}]
+    plugin.process_writes(influx, batches, {"model_name": "pump"})
+    assert influx.written[0].tags == {"model_name": "pump"}
+
+
+def test_a_source_column_named_like_our_tag_is_not_copied():
+    influx = model_influx()
+    influx.schema["pump"] = {**PUMP_SCHEMA["pump"], "model_name": plugin.TAG_TYPE}
+    rows = [{"a": 4.0, "b": 15.0, "machine": "p1", "model_name": "X200"}]
+    plugin.process_writes(
+        influx, [{"table_name": "pump", "rows": rows}], {"model_name": "pump"}
+    )
+    assert influx.written[0].tags == {"machine": "p1", "model_name": "pump"}
+
+    influx = model_influx()
+    plugin.process_writes(
+        influx,
+        [{"table_name": "pump", "rows": rows}],
+        {"model_name": "pump", "tags": "machine model_name"},
+    )
+    assert not influx.written
+    assert influx.logs[0][0] == "error" and "tags cannot include" in influx.logs[0][1]
+
+
+@pytest.mark.parametrize("target", ["#preds", "preds\\", "pre\nds", "pre\rds"])
+def test_unusable_target_tables_are_rejected(target):
+    influx = model_influx()
+    batches = [{"table_name": "pump", "rows": [{"a": 4.0, "b": 15.0}]}]
+    plugin.process_writes(
+        influx, batches, {"model_name": "pump", "target_table": target}
+    )
+    assert not influx.written
+    [(level, text)] = influx.logs
+    assert level == "error" and "invalid target table" in text
 
 
 def test_the_model_is_read_from_the_database_and_cached_briefly():

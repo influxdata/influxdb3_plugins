@@ -1,0 +1,90 @@
+# Signal Generator Plugin Configuration
+# Copy this file to your PLUGIN_DIR and reference it with `--trigger-arguments config_file_path=signal_generator_scheduled_config.toml`.
+# config_file_path is not a TOML key: set it as a trigger argument or in INFLUXDB3_SIGNAL_GENERATOR_CONFIG_FILE_PATH.
+# The path ends in .toml; a relative path resolves against the plugin directory.
+# Every setting below is commented out, so the file changes nothing until a line is uncommented.
+# An uncommented setting overrides the same setting from trigger arguments and environment variables:
+# uncomment only the settings this file must control.
+# An unknown key is an error.
+
+########## Required Parameters ##########
+# No required parameters
+
+########## Optional Parameters ##########
+
+# Measurement to write to. A string that is not empty, has no line break,
+# does not start with # and does not end with a backslash. Default: "signal"
+#measurement = "signal"
+# Field name of the generated value. Same rules as measurement, except # is allowed;
+# "time" is reserved and the name must differ from every tag key. Default: "value"
+#field = "value"
+
+# Rate of generated points. A number above 0 and up to 1000000. Default: 1.0
+#points_per_second = 1.0
+# Upper bound of points written per run; a larger backlog is caught up over the next runs. An integer from 1 to 10000000. Default: 1000000
+#max_points_per_run = 1000000
+
+# Simulated outages (no points are written inside a gap). true or false. Default: true
+# The gap_* bounds below are checked even when this is false.
+#gap_enabled = true
+# Shortest gap in seconds. A number of 0 or more, at most gap_max_duration_seconds. Default: 10.0
+#gap_min_duration_seconds = 10.0
+# Longest gap in seconds. A number at least gap_min_duration_seconds and at most gap_min_interval_seconds. Default: 30.0
+#gap_max_duration_seconds = 30.0
+# Shortest time between gap starts in seconds. A number above 0, at least gap_max_duration_seconds and at most gap_max_interval_seconds. Default: 120.0
+#gap_min_interval_seconds = 120.0
+# Longest time between gap starts in seconds. A number at least gap_min_interval_seconds. Default: 240.0
+#gap_max_interval_seconds = 240.0
+
+# Database to write to; created if missing. A string; unset writes to the trigger's database.
+#target_database = "signal_db"
+# Timestamp jitter in seconds (0 disables it). A number of 0 or more with interval - 2 * amplitude >= 1 microsecond,
+# where interval = 1 / points_per_second. Unset: 10% of the interval.
+#jitter_amplitude_seconds = 0.05
+# Integer from -9223372036854775808 to 18446744073709551615 that makes the jitter reproducible. Unset: random.
+#jitter_seed = 42
+# Integer from -9223372036854775808 to 18446744073709551615 that makes the gap schedule reproducible. Unset: random.
+#gap_seed = 42
+
+########## Waveforms ##########
+# Summed into the generated value. `type` is one of:
+#   constant: value
+#   sine, triangle, sawtooth: frequency (Hz, >= 0), amplitude (>= 0), offset, phase
+#   square: frequency (Hz, >= 0), amplitude (>= 0), offset, phase, duty_cycle (0 to 1)
+#   noise: stddev (>= 0), mean, seed (integer, same range as gap_seed)
+#   spike: probability (0 to 1), min_amplitude (>= 0), max_amplitude (>= 0), seed (integer)
+# Every parameter is optional; omitted ones take the waveform's built-in default.
+# min_amplitude must not exceed max_amplitude when both are set.
+# Numbers must be finite, and the largest possible sum of the waveforms must stay finite: per waveform the largest
+# absolute value (constant: |value|; sine, square, triangle, sawtooth: |offset| + |amplitude|; spike: the largest of
+# |min_amplitude|, |max_amplitude| and the difference; noise: |mean| + 40 standard deviations).
+# The position of a waveform in the list is part of the key of a seeded noise or spike.
+# The four tables below are the default waveforms, used when no source sets `waveforms`.
+# Uncomment whole tables (the [[waveforms]] line with its keys): the uncommented tables replace
+# the whole waveform list from trigger arguments and environment variables.
+#[[waveforms]]
+#type = "constant"
+#value = 30.0
+
+#[[waveforms]]
+#type = "sine"
+#frequency = 0.005
+#amplitude = 10.0
+
+#[[waveforms]]
+#type = "noise"
+#stddev = 0.5
+
+#[[waveforms]]
+#type = "spike"
+#probability = 0.005
+#min_amplitude = 8.0
+#max_amplitude = 15.0
+
+########## Tags ##########
+# Tags written with every point: tag key = value. Keys follow the field rules and differ from `field`;
+# values are not empty and have no line break. Default: no tags.
+# Uncomment the [tags] line together with its keys: an uncommented [tags] table replaces the tags
+# from trigger arguments and environment variables, even when it is empty.
+#[tags]
+#host = "generator-01"

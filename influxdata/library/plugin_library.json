@@ -11,7 +11,7 @@
                 "docs_file_link": "https://github.com/influxdata/influxdb3_plugins/blob/main/influxdata/downsampler/README.md",
                 "required_plugins": [],
                 "required_libraries": [],
-                "last_update": "2025-07-18",
+                "last_update": "2026-12-11",
                 "trigger_types_supported": ["scheduler", "http"]
             },
             {
@@ -80,7 +80,7 @@
                 "docs_file_link": "https://github.com/influxdata/influxdb3_plugins/blob/main/influxdata/basic_transformation/README.md",
                 "required_plugins": [],
                 "required_libraries": ["pint"],
-                "last_update": "2025-07-18",
+                "last_update": "2026-12-11",
                 "trigger_types_supported": ["scheduler", "data_writes"]
             },
             {
@@ -161,7 +161,7 @@
                 "docs_file_link": "https://github.com/influxdata/influxdb3_plugins/blob/main/influxdata/nws_weather/README.md",
                 "required_plugins": [],
                 "required_libraries": [],
-                "last_update": "2025-12-04",
+                "last_update": "2026-12-11",
                 "trigger_types_supported": ["scheduler"]
             },
             {
@@ -205,7 +205,7 @@
                 "docs_file_link": "https://github.com/influxdata/influxdb3_plugins/blob/main/influxdata/mqtt_subscriber/README.md",
                 "required_plugins": [],
                 "required_libraries": ["paho-mqtt", "jsonpath-ng"],
-                "last_update": "2026-03-06",
+                "last_update": "2026-12-11",
                 "trigger_types_supported": ["scheduler"]
             },
             {
@@ -238,7 +238,7 @@
                 "docs_file_link": "https://github.com/influxdata/influxdb3_plugins/blob/main/influxdata/kafka_subscriber/README.md",
                 "required_plugins": [],
                 "required_libraries": ["confluent-kafka>=2.15.0", "jsonpath-ng", "httpx", "fastavro", "jsonschema", "grpcio-tools>=1.54.0", "protobuf>=4.22.0", "authlib", "cachetools"],
-                "last_update": "2026-07-07",
+                "last_update": "2026-12-11",
                 "trigger_types_supported": ["scheduler"]
             },
             {
@@ -249,7 +249,7 @@
                 "docs_file_link": "https://github.com/influxdata/influxdb3_plugins/blob/main/influxdata/amqp_subscriber/README.md",
                 "required_plugins": [],
                 "required_libraries": ["pika", "jsonpath-ng"],
-                "last_update": "2026-03-06",
+                "last_update": "2026-12-11",
                 "trigger_types_supported": ["scheduler"]
             },
             {
@@ -271,7 +271,7 @@
                 "docs_file_link": "https://github.com/influxdata/influxdb3_plugins/blob/main/influxdata/opcua/README.md",
                 "required_plugins": [],
                 "required_libraries": ["asyncua"],
-                "last_update": "2026-07-28",
+                "last_update": "2026-12-11",
                 "trigger_types_supported": ["scheduler"]
             },
             {
@@ -281,8 +281,8 @@
                 "author": "InfluxData",
                 "docs_file_link": "https://github.com/influxdata/influxdb3_plugins/blob/main/influxdata/signal_generator/README.md",
                 "required_plugins": [],
-                "required_libraries": [],
-                "last_update": "2026-07-09",
+                "required_libraries": ["influxdata-plugin-utils>=0.5.0"],
+                "last_update": "2026-12-01",
                 "trigger_types_supported": ["scheduler"]
             },
             {
@@ -354,12 +354,12 @@
             {
                 "name": "Chronos Forecasting",
                 "path": "influxdata/chronos_forecasting/chronos_forecasting.py",
-                "description": "[BETA] Requires InfluxDB 3.8.2+. Zero-shot time-series forecasting with Amazon Chronos models from HuggingFace: on-demand HTTP and scheduled forecasts of a measurement field or of any SQL query, per series, with prediction intervals and optional Chronos-2 covariates. Implements the shared forecasting interface used by InfluxDB 3 Explorer.",
+                "description": "[BETA] Requires InfluxDB 3.8.2+. Zero-shot time-series forecasting with Amazon Chronos models from HuggingFace: on-demand HTTP and scheduled forecasts of a measurement field or of any SQL query, per series, with prediction intervals, optional Chronos-2 or Chronos-3 covariates and notes about expected changes for Chronos-3. Implements the shared forecasting interface used by InfluxDB 3 Explorer.",
                 "author": "InfluxData",
                 "docs_file_link": "https://github.com/influxdata/influxdb3_plugins/blob/main/influxdata/chronos_forecasting/README.md",
                 "required_plugins": [],
-                "required_libraries": ["chronos-forecasting", "torch", "influxdata-plugin-utils>=0.5.0"],
-                "last_update": "2026-11-10",
+                "required_libraries": ["chronos-forecasting>=3.0.0,<4", "torch>=2.7,<3", "influxdata-plugin-utils>=0.5.0,<1"],
+                "last_update": "2026-12-22",
                 "trigger_types_supported": ["scheduler", "http"]
             },
             {
@@ -449,6 +449,17 @@
                 "required_libraries": ["influxdata-plugin-utils>=0.4.0", "reverse_geocode", "shapely", "jsonpath-ng", "h3", "pygeohash", "s2sphere", "scipy"],
                 "last_update": "2026-09-03",
                 "trigger_types_supported": ["data_writes", "http"]
+            },
+            {
+                "name": "Scheduled SQL",
+                "path": "influxdata/scheduled_sql/scheduled_sql.py",
+                "description": "[BETA] Requires InfluxDB 3.8.2+. Runs a SQL query over consecutive time windows on a schedule or on request and writes the result rows to a table. Includes an HTTP endpoint for backfills and dry runs.",
+                "author": "InfluxData",
+                "docs_file_link": "https://github.com/influxdata/influxdb3_plugins/blob/main/influxdata/scheduled_sql/README.md",
+                "required_plugins": [],
+                "required_libraries": ["influxdata-plugin-utils>=0.6.0", "tzdata"],
+                "last_update": "2026-12-10",
+                "trigger_types_supported": ["scheduler", "http"]
             }
         ]
     }

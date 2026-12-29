@@ -35,7 +35,7 @@
         {
             "name": "target_database",
             "example": "transformed_db",
-            "description": "Optional InfluxDB database name for writing transformed data.",
+            "description": "Optional InfluxDB database name for writing transformed data. Default: 'default' (a database named default, not the trigger's database).",
             "required": false
         },
         {
@@ -115,7 +115,7 @@
         {
             "name": "target_database",
             "example": "transformed_db",
-            "description": "Optional InfluxDB database name for writing transformed data.",
+            "description": "Optional InfluxDB database name for writing transformed data. Default: 'default' (a database named default, not the trigger's database).",
             "required": false
         },
         {

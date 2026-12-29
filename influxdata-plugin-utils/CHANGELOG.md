@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-08
+
+### Added
+
+- `introspection.get_query_tables(influxdb3_local, sql, args=None, *, database=None)`
+  returns `(tables, system_tables)`, the sorted names of the tables a query
+  reads, taken from the logical plan of `EXPLAIN FORMAT pgjson <sql>`
+  (InfluxDB 3.4+): a subquery, alias or CTE resolves to the tables it scans.
+  `tables` holds the tables of the database by their catalog name, a dot
+  included; `system_tables` holds `system` and `information_schema` tables as
+  `schema.name` (`system.queries`). Every scanned name is checked with one
+  `SHOW TABLES` query: the table functions `generate_series` and `range` and a
+  recursive CTE that reads its own rows are not tables, and the view
+  `system.processing_engine_logs` is a system table; a table of the database
+  that has the name of such a scan is listed too. The table that
+  `last_cache(...)`, `distinct_cache(...)` or `tag_values(...)` reads, which
+  the plan does not name, is taken from the query text: when the query reads
+  through one of them, every mention of the function in the text must be a
+  call with one or two plain string literals (`last_cache('cpu')`,
+  `last_cache('cpu', 'my_cache')`). The answer holds for the given `args`, the
+  `$name` parameters of the query, at the time of the call. A query that
+  cannot be planned, or an engine older than 3.4, raises `ValueError` with the
+  engine's error; so do a plan or a catalog that cannot be read, a scan that
+  is none of the above (another table function included), and a mention of
+  these three functions that is not such a call.
+
 ## [0.5.0] - 2026-09-16
 
 ### Added
@@ -222,7 +248,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `write` — `build_line`, `build_line_typed`, `add_field_with_type`,
   `write_data` (batching + retry), `BatchLines`.
 
-[Unreleased]: https://github.com/influxdata/influxdb3_plugins/compare/utils-v0.5.0...HEAD
+[Unreleased]: https://github.com/influxdata/influxdb3_plugins/compare/utils-v0.6.0...HEAD
+[0.6.0]: https://github.com/influxdata/influxdb3_plugins/compare/utils-v0.5.0...utils-v0.6.0
 [0.5.0]: https://github.com/influxdata/influxdb3_plugins/compare/utils-v0.4.0...utils-v0.5.0
 [0.4.0]: https://github.com/influxdata/influxdb3_plugins/compare/utils-v0.3.1...utils-v0.4.0
 [0.3.1]: https://github.com/influxdata/influxdb3_plugins/compare/utils-v0.3.0...utils-v0.3.1

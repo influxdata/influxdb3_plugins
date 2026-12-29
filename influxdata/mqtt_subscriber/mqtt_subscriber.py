@@ -71,7 +71,7 @@
         {
             "name": "client_id",
             "example": "influxdb3_mqtt_client",
-            "description": "MQTT client identifier. Must be unique per broker. Auto-generated if not specified.",
+            "description": "MQTT client identifier. Default: 'influxdb3_mqtt_subscriber', shared by every trigger that does not set it. Set a unique value for each trigger that connects to the same broker.",
             "required": false
         },
         {
@@ -107,13 +107,13 @@
         {
             "name": "client_cert",
             "example": "certs/client.crt",
-            "description": "Path to client certificate for mutual TLS. Both client_cert and client_key must be provided together.",
+            "description": "Path to client certificate for mutual TLS. Requires ca_cert and client_key; ignored without ca_cert.",
             "required": false
         },
         {
             "name": "client_key",
             "example": "certs/client.key",
-            "description": "Path to client private key for mutual TLS. Both client_cert and client_key must be provided together.",
+            "description": "Path to client private key for mutual TLS. Requires ca_cert and client_cert; ignored without ca_cert.",
             "required": false
         },
         {
@@ -308,7 +308,8 @@ class MQTTConfig:
 
     @staticmethod
     def _resolve_path(path: str, description: str) -> str:
-        """Resolve path - absolute paths used as-is, relative paths resolved from PLUGIN_DIR.
+        """Resolve path - absolute paths used as-is, relative paths resolved from PLUGIN_DIR,
+        else from INFLUXDB3_PLUGIN_DIR or the parent of VIRTUAL_ENV that contains the file.
 
         Args:
             path: File path (absolute or relative)
@@ -318,7 +319,7 @@ class MQTTConfig:
             Resolved absolute path
 
         Raises:
-            ValueError: If path is relative and PLUGIN_DIR is not set
+            ValueError: If path is relative, PLUGIN_DIR is not set and no fallback directory contains the file
         """
         if os.path.isabs(path):
             return path
@@ -958,7 +959,8 @@ class MQTTConnectionManager:
 
     @staticmethod
     def _resolve_path(path: str, description: str) -> str:
-        """Resolve path - absolute paths used as-is, relative paths resolved from PLUGIN_DIR.
+        """Resolve path - absolute paths used as-is, relative paths resolved from PLUGIN_DIR,
+        else from INFLUXDB3_PLUGIN_DIR or the parent of VIRTUAL_ENV that contains the file.
 
         Args:
             path: File path (absolute or relative)
@@ -968,7 +970,7 @@ class MQTTConnectionManager:
             Resolved absolute path
 
         Raises:
-            ValueError: If path is relative and PLUGIN_DIR is not set
+            ValueError: If path is relative, PLUGIN_DIR is not set and no fallback directory contains the file
         """
         if os.path.isabs(path):
             return path

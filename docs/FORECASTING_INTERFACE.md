@@ -602,8 +602,14 @@ has the HTTP status of its code, with the same JSON body.
 | `too_few_points`    | Series  | None        | Fewer history points than the model's `min_points`                                                              |
 | `model_unavailable` | Either  | `503`       | The model failed to load or download, or the external service that runs it is unreachable                       |
 | `timeout`           | Request | `504`       | The run, or a call to an external service, exceeded its time budget                                             |
+| `packages_missing`  | Request | `500`       | The plugin's Python packages are not installed, or their version is not supported                               |
+| `restart_needed`    | Request | `500`       | The packages fail to import: installed or upgraded while InfluxDB was running, or the plugin cannot tell why    |
+| `packages_broken`   | Request | `500`       | The packages are installed and InfluxDB was restarted since, but they still fail to import                      |
 | `internal`          | Either  | `500`       | A failure no other code covers: a query, the inference, or the write failed                                     |
 | `other`             | Either  | `400`       | A plugin-specific condition, such as a failed validation or a service's rate limit. `message` explains it.      |
+
+A plugin that does not tell these package failures apart returns `internal`. A client shows `message` for a code it does
+not know.
 
 A request-level error:
 

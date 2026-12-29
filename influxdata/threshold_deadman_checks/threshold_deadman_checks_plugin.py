@@ -1261,7 +1261,10 @@ def process_scheduled_call(influxdb3_local, call_time: datetime, args: dict):
         tags: list = get_measurement_tags(influxdb3_local, measurement, task_id)
         window: timedelta = config["window"]
         interval: str = interval_literal(config["interval"])
-        time_to: datetime = call_time.replace(tzinfo=timezone.utc)
+        # The engine passes call_time as a naive datetime in the server's local
+        # time (datetime.fromtimestamp), so convert it with astimezone. Do not
+        # use replace(tzinfo=utc): that shifts the window by the UTC offset.
+        time_to: datetime = call_time.astimezone(timezone.utc)
         time_from: datetime = time_to - window
         influxdb3_local.info(
             f"[{task_id}] Querying data in '{measurement}' from {time_from} to {time_to}"

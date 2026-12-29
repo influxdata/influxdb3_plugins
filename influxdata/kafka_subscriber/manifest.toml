@@ -2,7 +2,7 @@ manifest_schema_version = "1.2"
 
 [plugin]
 name = "kafka_subscriber"
-version = "0.4.0"
+version = "0.4.1"
 description = "Ingests Kafka messages into InfluxDB 3 with JSON, Line Protocol, text, Avro, JSON Schema, and Protobuf decoding, plus Schema Registry and local schema support."
 triggers = ["process_scheduled_call"]
 homepage = "https://www.influxdata.com/"

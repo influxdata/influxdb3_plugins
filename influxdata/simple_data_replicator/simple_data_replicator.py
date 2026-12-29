@@ -1231,7 +1231,7 @@ def process_scheduled_call(
 
     Args:
         influxdb3_local: An object providing logging and querying capabilities to the local InfluxDB.
-        call_time (datetime): The scheduled time of execution (UTC-aware will be enforced).
+        call_time (datetime): Scheduled run time in the server's local time zone.
         args (dict | None): A dictionary of required and optional parameters, including:
             Required:
                 - host (str): Remote host address, possibly with port (e.g., "example.com:8086").
@@ -1327,7 +1327,8 @@ def process_scheduled_call(
         field_renames: dict = parse_field_renames_for_schedule(args, task_id)
         offset: timedelta = parse_offset(args, task_id)
         window: timedelta = parse_window(args, task_id)
-        call_time_: datetime = call_time.replace(tzinfo=timezone.utc)
+        # The engine passes call_time naive, in the server's local time zone.
+        call_time_: datetime = call_time.astimezone(timezone.utc)
 
         time_to: datetime = call_time_ - offset
         time_from: datetime = time_to - window

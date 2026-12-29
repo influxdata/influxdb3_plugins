@@ -2793,7 +2793,7 @@ def process_scheduled_call(
 
     Args:
         influxdb3_local: Processing engine API handle for queries, writes, and logging.
-        call_time: When the trigger fired.
+        call_time: When the trigger fired, in the server's local time zone.
         args: Trigger arguments; config_file_path points at a TOML file whose
             keys override them.
 
@@ -2806,7 +2806,9 @@ def process_scheduled_call(
             cfg = _load_settings(args, SCHEDULED_NAMES)
         except ValueError as exc:
             raise ForecastError("bad_request", str(exc)) from exc
-        req = _resolve(cfg, scheduled=True, now_ns=_to_ns(call_time))
+        # The engine passes call_time naive, in the server's local time zone.
+        now_ns = _to_ns(call_time.astimezone(timezone.utc))
+        req = _resolve(cfg, scheduled=True, now_ns=now_ns)
         if cfg["is_sending_alert"] and not req.validation_ns:
             influxdb3_local.warn(
                 f"[{task_id}] is_sending_alert has no effect without validation_window: "

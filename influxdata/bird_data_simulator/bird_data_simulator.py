@@ -22,7 +22,7 @@ import math
 import random
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from faker import Faker
@@ -578,8 +578,7 @@ def _build_faker(rng: random.Random):
 
 def _datetime_to_ns(value: Any) -> int:
     if isinstance(value, datetime):
-        if value.tzinfo is None:
-            value = value.replace(tzinfo=timezone.utc)
+        # The engine passes call_time naive, in the server's local time zone.
         return int(value.timestamp() * 1_000_000_000)
 
     if isinstance(value, (int, float)):

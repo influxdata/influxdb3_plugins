@@ -1,4 +1,5 @@
 import json
+import time
 from collections import deque
 from datetime import datetime, timedelta, timezone
 
@@ -85,6 +86,16 @@ def plugin_dir(monkeypatch, tmp_path):
     monkeypatch.setenv("PLUGIN_DIR", str(tmp_path))
     monkeypatch.delenv("INFLUXDB3_AUTH_TOKEN", raising=False)
     return tmp_path
+
+
+@pytest.fixture
+def utc_minus_5(monkeypatch):
+    """Run the server clock at UTC-5."""
+    with monkeypatch.context() as patch:
+        patch.setenv("TZ", "EST5")
+        time.tzset()
+        yield
+    time.tzset()
 
 
 WRITES_ARGS = {
@@ -640,11 +651,12 @@ def test_scheduled_handles_empty_window(plugin_dir, sent):
     assert any("No data found" in m for m in influxdb3_local.messages("info"))
 
 
-def test_scheduled_queries_the_configured_window(plugin_dir, sent):
+def test_scheduled_queries_the_configured_window(plugin_dir, sent, utc_minus_5):
     influxdb3_local = FakeInfluxdb3Local(rows=[])
 
+    # naive server-local time, as the engine passes it: 12:00 UTC
     plugin.process_scheduled_call(
-        influxdb3_local, datetime(2026, 8, 16, 12, 0, 0), dict(SCHEDULED_ARGS)
+        influxdb3_local, datetime(2026, 8, 16, 7, 0, 0), dict(SCHEDULED_ARGS)
     )
 
     data_query = influxdb3_local.queries[-1]

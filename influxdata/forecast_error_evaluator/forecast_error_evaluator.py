@@ -737,7 +737,7 @@ def process_scheduled_call(
 
     Args:
         influxdb3_local: InfluxDB client for queries, caching, and logging.
-        call_time (datetime): UTC timestamp at which this scheduled function runs.
+        call_time (datetime): Scheduled run time in the server's local time zone; the end of the window.
         args (dict):
             Required:
               - "forecast_measurement" (str): Measurement holding forecast data.
@@ -824,9 +824,8 @@ def process_scheduled_call(
             f"thresholds={error_thresholds}, tags={tags}, senders={list(senders_config)}"
         )
 
-        end_time: datetime = (
-            call_time if call_time.tzinfo else call_time.replace(tzinfo=timezone.utc)
-        )
+        # The engine passes call_time naive, in the server's local time zone.
+        end_time: datetime = call_time.astimezone(timezone.utc)
         start_time: datetime = end_time - window
         df_forecast: pd.DataFrame | None = query_series(
             influxdb3_local,

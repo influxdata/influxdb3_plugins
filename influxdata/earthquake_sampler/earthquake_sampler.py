@@ -771,7 +771,8 @@ def process_scheduled_call(
     else:
         source = _redact_url(source_url) if source_url else feed
 
-    now_ns = int(call_time.replace(tzinfo=timezone.utc).timestamp() * 1_000_000_000)
+    # The engine passes call_time naive, in the server's local time zone.
+    now_ns = int(call_time.astimezone(timezone.utc).timestamp() * 1_000_000_000)
 
     items: List[Dict[str, Any]] = []
     if source_type == "influxdb_table":

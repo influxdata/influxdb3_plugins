@@ -508,8 +508,8 @@ def process_scheduled_call(
             task_id,
         )
 
-        # The engine passes call_time as naive UTC.
-        window_end: datetime = call_time.replace(tzinfo=timezone.utc) - offset
+        # The engine passes call_time naive, in the server's local time zone.
+        window_end: datetime = call_time.astimezone(timezone.utc) - offset
         window_start: datetime = window_end - window
 
         query_start: datetime = window_start - grid_pad - pad

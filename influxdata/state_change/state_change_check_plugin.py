@@ -1083,7 +1083,7 @@ def process_scheduled_call(influxdb3_local, call_time: datetime, args: dict) -> 
 
     Args:
         influxdb3_local: InfluxDB client instance used for querying and logging.
-        call_time (datetime): UTC timestamp of the scheduled run; the end of the window.
+        call_time (datetime): Scheduled run time in the server's local time zone; the end of the window.
         args (dict): Runtime arguments of the trigger.
     """
     task_id: str = str(uuid.uuid4())
@@ -1126,7 +1126,8 @@ def process_scheduled_call(influxdb3_local, call_time: datetime, args: dict) -> 
 
         tags: list = get_measurement_tags(influxdb3_local, measurement, task_id)
         window: timedelta = config["window"]
-        end_time: datetime = call_time.replace(tzinfo=timezone.utc)
+        # The engine passes call_time naive, in the server's local time zone.
+        end_time: datetime = call_time.astimezone(timezone.utc)
         start_time: datetime = end_time - window
         influxdb3_local.info(
             f"[{task_id}] Querying '{measurement}' from {start_time} to {end_time}"

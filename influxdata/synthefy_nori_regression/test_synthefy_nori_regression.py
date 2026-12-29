@@ -11,6 +11,7 @@ import re
 import math
 import os
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -1445,11 +1446,22 @@ def test_scheduled_run_writes_predictions(monkeypatch):
     assert len(local.writes) == 1
 
 
-def test_scheduled_run_anchors_the_window_to_call_time(monkeypatch):
+@pytest.fixture
+def utc_minus_5(monkeypatch):
+    """Run the server clock at UTC-5."""
+    with monkeypatch.context() as patch:
+        patch.setenv("TZ", "EST5")
+        time.tzset()
+        yield
+    time.tzset()
+
+
+def test_scheduled_run_anchors_the_window_to_call_time(monkeypatch, utc_minus_5):
     monkeypatch.setenv(nr.API_KEY_ENV_VAR, "k")
     local = FakeLocal({"information_schema": SENSOR_SCHEMA})
+    # naive server-local time, as the engine passes it: 12:00 UTC
     nr.process_scheduled_call(
-        local, datetime(2026, 6, 1, 12, 0), {**BASE_ARGS, "window": "1h"}
+        local, datetime(2026, 6, 1, 7, 0), {**BASE_ARGS, "window": "1h"}
     )
     data_query = [q for q in local.queries if "information_schema" not in q["sql"]][0]
     assert data_query["args"]["start_ts"] == "2026-06-01T11:00:00Z"

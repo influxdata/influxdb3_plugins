@@ -1,5 +1,6 @@
 import json
 import re
+import time
 from datetime import datetime, timedelta, timezone
 
 import pandas as pd
@@ -105,6 +106,16 @@ def plugin_dir(monkeypatch, tmp_path):
     monkeypatch.setenv("PLUGIN_DIR", str(tmp_path))
     monkeypatch.delenv("INFLUXDB3_AUTH_TOKEN", raising=False)
     return tmp_path
+
+
+@pytest.fixture
+def utc_minus_5(monkeypatch):
+    """Run the server clock at UTC-5."""
+    with monkeypatch.context() as patch:
+        patch.setenv("TZ", "EST5")
+        time.tzset()
+        yield
+    time.tzset()
 
 
 SCHED_ARGS = {
@@ -486,16 +497,22 @@ def test_pending_state_from_outside_the_window_is_discarded(plugin_dir, sent):
     )
 
 
-def test_window_bounds_keep_the_call_time_instant(plugin_dir):
+@pytest.mark.parametrize(
+    "call_time",
+    [
+        datetime(2026, 1, 1, 7, 0),  # naive server-local time, as the engine passes it
+        datetime(2026, 1, 1, 15, 0, tzinfo=timezone(timedelta(hours=3))),
+    ],
+)
+def test_window_bounds_keep_the_call_time_instant(plugin_dir, utc_minus_5, call_time):
     influxdb3_local = client([10.0], [10.0])
-    aware_call_time = datetime(2026, 1, 1, 12, 0, tzinfo=timezone(timedelta(hours=3)))
 
-    plugin.process_scheduled_call(influxdb3_local, aware_call_time, dict(SCHED_ARGS))
+    plugin.process_scheduled_call(influxdb3_local, call_time, dict(SCHED_ARGS))
 
     bounds = [
         params for _, params in influxdb3_local.queries if params and "end" in params
     ]
-    assert bounds and bounds[0]["end"] == aware_call_time.isoformat()
+    assert bounds and bounds[0]["end"] == "2026-01-01T12:00:00+00:00"
 
 
 def test_failed_delivery_is_retried_on_the_next_run(plugin_dir, failing_posts):

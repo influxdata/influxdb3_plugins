@@ -2,7 +2,7 @@ manifest_schema_version = "1.2"
 
 [plugin]
 name = "earthquake_sampler"
-version = "0.1.0"
+version = "0.1.1"
 description = "Ingests USGS earthquake events on a schedule and writes normalized records for dashboards and alerting, with optional canonical quake-schema output."
 triggers = ["process_scheduled_call"]
 homepage = "https://www.influxdata.com/"

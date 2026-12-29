@@ -1,5 +1,6 @@
 import base64
 import json
+import time
 from datetime import datetime, timedelta, timezone
 from itertools import chain
 
@@ -99,6 +100,16 @@ def plugin_dir(monkeypatch, tmp_path):
     monkeypatch.delenv("INFLUXDB3_PLUGIN_DIR", raising=False)
     monkeypatch.delenv("INFLUXDB3_AUTH_TOKEN", raising=False)
     return tmp_path
+
+
+@pytest.fixture
+def utc_minus_5(monkeypatch):
+    """Run the server clock at UTC-5."""
+    with monkeypatch.context() as patch:
+        patch.setenv("TZ", "EST5")
+        time.tzset()
+        yield
+    time.tzset()
 
 
 START = datetime(2026, 8, 13, 12, 0, tzinfo=timezone.utc)
@@ -728,8 +739,12 @@ def test_missing_field_column_is_reported(plugin_dir, sent):
     assert sent == []
 
 
-def test_query_covers_the_window_and_quotes_identifiers(plugin_dir, sent):
-    local = run(local=FakeInfluxdb3Local(rows=rows([10.0])))
+def test_query_covers_the_window_and_quotes_identifiers(plugin_dir, sent, utc_minus_5):
+    # naive server-local time, as the engine passes it: the instant of CALL_TIME
+    local = run(
+        local=FakeInfluxdb3Local(rows=rows([10.0])),
+        call_time=datetime(2026, 8, 13, 8, 0),
+    )
     query, params = local.window_query()
 
     assert '"usage", "time", "host"' in query

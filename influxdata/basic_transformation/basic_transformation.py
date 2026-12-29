@@ -1412,7 +1412,7 @@ def process_scheduled_call(
     Args:
         influxdb3_local: InfluxDB client or logger-like instance used for querying, writing,
                          and logging (methods: .query, .error, .info, .warn, .write_to_db, etc.).
-        call_time (datetime): The current timestamp (UTC). Used to compute the end of the query window.
+        call_time (datetime): Scheduled run time in the server's local time zone; the end of the query window.
         args (dict | None): Dictionary of configuration parameters (all values are strings):
             Required keys:
                 - "measurement": source measurement name (str).
@@ -1537,7 +1537,8 @@ def process_scheduled_call(
         influxdb3_local.info(f"[{task_id}] Configuration parsed - custom_replacements: {len(custom_replacements)}, custom_regex: {len(custom_regex)}, filters: {len(filters)}")
 
         # Query InfluxDB
-        end_time: datetime = call_time.replace(tzinfo=timezone.utc)
+        # The engine passes call_time naive, in the server's local time zone.
+        end_time: datetime = call_time.astimezone(timezone.utc)
         start_time: datetime = end_time - window
         influxdb3_local.info(f"[{task_id}] Query window: {start_time} to {end_time}")
 

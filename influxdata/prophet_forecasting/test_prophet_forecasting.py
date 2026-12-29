@@ -10,6 +10,7 @@ import json
 import logging
 import math
 import re
+import time
 import tomllib
 from collections import namedtuple
 from datetime import datetime, timedelta, timezone
@@ -42,7 +43,8 @@ HOUR = 60 * MINUTE
 DAY = 24 * HOUR
 # 2027-01-15T08:00:00Z, a whole hour, so raw points and sampling buckets line up.
 NOW = 1_800_000_000 * SECOND
-CALL_TIME = datetime.fromtimestamp(NOW // SECOND, timezone.utc).replace(tzinfo=None)
+# Naive server-local time, as the engine passes it.
+CALL_TIME = datetime.fromtimestamp(NOW // SECOND)
 
 REQUEST = {
     "source_measurement": "cpu",
@@ -2691,12 +2693,22 @@ def test_a_scheduled_run_writes_and_returns_nothing():
     assert local.written[0].measurement == "_forecasts.cpu"
 
 
-def test_a_scheduled_run_takes_its_times_from_the_trigger():
+@pytest.fixture
+def utc_minus_5(monkeypatch):
+    """Run the server clock at UTC-5."""
+    with monkeypatch.context() as patch:
+        patch.setenv("TZ", "EST5")
+        time.tzset()
+        yield
+    time.tzset()
+
+
+def test_a_scheduled_run_takes_its_times_from_the_trigger(utc_minus_5):
     local = FakeLocal(history())
 
     plugin.process_scheduled_call(
         local,
-        CALL_TIME + timedelta(minutes=40),
+        datetime.fromtimestamp(NOW_0840 // SECOND),
         {
             "source_measurement": "cpu",
             "field": "usage",

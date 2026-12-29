@@ -844,8 +844,8 @@ def process_scheduled_call(
         if window < parsed["interval"]:
             raise Exception(f"[{task_id}] window must be at least one interval.")
 
-        # The engine passes call_time as naive UTC.
-        window_end: datetime = call_time.replace(tzinfo=timezone.utc) - cfg.offset
+        # The engine passes call_time naive, in the server's local time zone.
+        window_end: datetime = call_time.astimezone(timezone.utc) - cfg.offset
         # The range extends one lookback back so recently closed gaps stay
         # visible; at least one window wide.
         lookback: timedelta = max(window, parsed["max_fill_gap"] or timedelta(0))

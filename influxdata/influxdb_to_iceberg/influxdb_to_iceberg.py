@@ -169,19 +169,21 @@ def parse_catalog_configs(args: dict, task_id: str) -> dict:
         decoded_bytes: bytes = base64.b64decode(input_params)
         decoded_str: str = decoded_bytes.decode("utf-8")
     except Exception:
-        raise Exception(
-            f"[{task_id}] Invalid base64 encoding in catalog_configs: {input_params}"
-        )
+        raise Exception(f"[{task_id}] Invalid base64 encoding in catalog_configs")
 
     try:
         # Parse JSON from decoded string
         params: dict = json.loads(decoded_str)
     except json.JSONDecodeError:
-        raise Exception(
-            f"[{task_id}] Invalid JSON in decoded catalog_configs: {decoded_str}"
-        )
+        raise Exception(f"[{task_id}] Invalid JSON in decoded catalog_configs")
 
     return params
+
+
+def format_catalog_error(error: Exception, catalog_configs: dict) -> str:
+    """Return the error text with the catalog URI masked, as it can hold a password."""
+    uri = catalog_configs.get("uri") if isinstance(catalog_configs, dict) else None
+    return str(error).replace(str(uri), "<uri>") if uri else str(error)
 
 
 def get_tag_names(influxdb3_local, measurement: str, task_id: str) -> list[str]:
@@ -435,7 +437,7 @@ def process_scheduled_call(
       - Each append writes a new file in Iceberg (normal behavior).
     """
     task_id = str(uuid.uuid4())
-    influxdb3_local.info(f"[{task_id}] Starting scheduled call with args: {args} and call_time: {call_time}")
+    influxdb3_local.info(f"[{task_id}] Starting scheduled call at {call_time}")
 
     # Override args with config file if specified
     if args:
@@ -474,11 +476,11 @@ def process_scheduled_call(
                         )
                         return
                     file_path = resolved
-                influxdb3_local.info(f"[{task_id}] Reading config file {file_path}")
+                influxdb3_local.info(f"[{task_id}] Reading config file")
                 with open(file_path, "rb") as f:
                     args = tomllib.load(f)
                     args["use_config_file"] = True
-                influxdb3_local.info(f"[{task_id}] New args content: {args}")
+                influxdb3_local.info(f"[{task_id}] Config file loaded successfully")
             except Exception:
                 influxdb3_local.error(f"[{task_id}] Failed to read config file")
                 return
@@ -512,10 +514,10 @@ def process_scheduled_call(
         auto_update_schema: bool = str(args.get("auto_update_schema", False)).lower() == "true"
         full_table_name: str = f"{namespace}.{table_name}"
         influxdb3_local.info(f"[{task_id}] Target Iceberg table: {full_table_name}")
-        influxdb3_local.info(f"[{task_id}] Auto update schema: {auto_update_schema}")
 
         # Determine time window
-        end_time: datetime = call_time.replace(tzinfo=timezone.utc)
+        # The engine passes call_time naive, in the server's local time zone.
+        end_time: datetime = call_time.astimezone(timezone.utc)
         start_time: datetime = end_time - window
         influxdb3_local.info(f"[{task_id}] Querying data from {start_time} to {end_time}")
 
@@ -579,7 +581,8 @@ def process_scheduled_call(
             catalog = load_catalog("iceberg", **catalog_configs)
             influxdb3_local.info(f"[{task_id}] Catalog loaded successfully.")
         except Exception as e:
-            influxdb3_local.error(f"[{task_id}] Error while loading catalog: {e}")
+            error_text: str = format_catalog_error(e, catalog_configs)
+            influxdb3_local.error(f"[{task_id}] Error while loading catalog: {error_text}")
             return
 
         # Create the namespace if it doesn't exist
@@ -748,7 +751,6 @@ def process_request(
         start_process_time: float = time.time()
 
         catalog_configs: dict = data["catalog_configs"]
-        influxdb3_local.info(f"[{task_id}] Catalog configs received: {catalog_configs}")
         included_fields: list | None = data.get("included_fields", None)
         excluded_fields: list = data.get("excluded_fields", [])
         namespace: str = data.get("namespace", "default")
@@ -756,7 +758,6 @@ def process_request(
         auto_update_schema: bool = str(data.get("auto_update_schema", False)).lower() == "true"
         full_table_name: str = f"{namespace}.{table_name}"
         influxdb3_local.info(f"[{task_id}] Target Iceberg table: {full_table_name}")
-        influxdb3_local.info(f"[{task_id}] Auto update schema: {auto_update_schema}")
 
         # Get data
         tags: list = get_tag_names(influxdb3_local, measurement, task_id)
@@ -805,8 +806,9 @@ def process_request(
             catalog = load_catalog("iceberg", **catalog_configs)
             influxdb3_local.info(f"[{task_id}] Catalog loaded successfully.")
         except Exception as e:
-            influxdb3_local.error(f"[{task_id}] Error while loading catalog: {e}")
-            return {"message": f"[{task_id}] Error while loading catalog: {e}"}
+            error_text: str = format_catalog_error(e, catalog_configs)
+            influxdb3_local.error(f"[{task_id}] Error while loading catalog: {error_text}")
+            return {"message": f"[{task_id}] Error while loading catalog: {error_text}"}
 
         # Create the namespace if it doesn't exist
         catalog.create_namespace_if_not_exists(namespace)

@@ -1052,11 +1052,11 @@ def process_scheduled_call(influxdb3_local, call_time, args=None):
     try:
         cfg = _load_config(args)
         api_key = _get_api_key()  # scheduled: no request headers, so the env var only
-        # The engine passes call_time as naive UTC; anchoring the window to it keeps the range
-        # reproducible for a given tick.
+        # The engine passes call_time naive, in the server's local time zone; anchoring the window
+        # to it keeps the range reproducible for a given tick.
         now = datetime.now(timezone.utc)
         if isinstance(call_time, datetime):
-            now = call_time.replace(tzinfo=timezone.utc) if not call_time.tzinfo else call_time
+            now = call_time.astimezone(timezone.utc)
         _run(influxdb3_local, cfg, api_key, now, task_id)
     except Exception as e:  # noqa: BLE001 - never let a scheduled run crash the engine
         influxdb3_local.error(f"[{task_id}] {type(e).__name__}: {_log_text(e)}")

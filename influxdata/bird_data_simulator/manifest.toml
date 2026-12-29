@@ -2,7 +2,7 @@ manifest_schema_version = "1.2"
 
 [plugin]
 name = "bird_data_simulator"
-version = "1.0.0"
+version = "1.0.1"
 description = "Generates synthetic bird tracking telemetry with persistent birds, ranges, simulated movement, speed, heading, and body temperature. Exposes only simple volume controls."
 triggers = ["process_scheduled_call"]
 homepage = "https://www.influxdata.com/"

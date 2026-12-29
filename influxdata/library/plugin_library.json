@@ -27,7 +27,7 @@
                     }
                 ],
                 "required_libraries": ["influxdata-plugin-utils>=0.3.0", "pandas", "requests"],
-                "last_update": "2026-08-23",
+                "last_update": "2026-12-29",
                 "trigger_types_supported": ["scheduler"]
             },
             {
@@ -42,7 +42,7 @@
                     "pyarrow",
                     "pyiceberg[s3fs,hive,sql-sqlite]"
                 ],
-                "last_update": "2025-07-18",
+                "last_update": "2026-12-29",
                 "trigger_types_supported": ["scheduler", "http"]
             },
             {
@@ -80,7 +80,7 @@
                 "docs_file_link": "https://github.com/influxdata/influxdb3_plugins/blob/main/influxdata/basic_transformation/README.md",
                 "required_plugins": [],
                 "required_libraries": ["pint"],
-                "last_update": "2026-12-11",
+                "last_update": "2026-12-29",
                 "trigger_types_supported": ["scheduler", "data_writes"]
             },
             {
@@ -91,7 +91,7 @@
                 "docs_file_link": "https://github.com/influxdata/influxdb3_plugins/blob/main/influxdata/prophet_forecasting/README.md",
                 "required_plugins": [],
                 "required_libraries": ["influxdata-plugin-utils>=0.5.0", "pandas>=2.0", "requests", "prophet"],
-                "last_update": "2026-11-05",
+                "last_update": "2026-12-29",
                 "trigger_types_supported": ["http", "scheduler"]
             },
             {
@@ -107,7 +107,7 @@
                     }
                 ],
                 "required_libraries": ["influxdata-plugin-utils>=0.3.0", "requests"],
-                "last_update": "2026-08-17",
+                "last_update": "2026-12-29",
                 "trigger_types_supported": ["scheduler", "data_writes"]
             },
             {
@@ -123,7 +123,7 @@
                     }
                 ],
                 "required_libraries": ["influxdata-plugin-utils>=0.3.0", "requests", "adtk", "pandas<3"],
-                "last_update": "2026-08-16",
+                "last_update": "2026-12-29",
                 "trigger_types_supported": ["scheduler"]
             },
             {
@@ -260,7 +260,7 @@
                 "docs_file_link": "https://github.com/influxdata/influxdb3_plugins/blob/main/influxdata/bird_data_simulator/README.md",
                 "required_plugins": [],
                 "required_libraries": ["Faker"],
-                "last_update": "2026-04-29",
+                "last_update": "2026-12-29",
                 "trigger_types_supported": ["scheduler"]
             },
             {
@@ -293,7 +293,7 @@
                 "docs_file_link": "https://github.com/influxdata/influxdb3_plugins/blob/main/influxdata/resampler/README.md",
                 "required_plugins": [],
                 "required_libraries": ["influxdata-plugin-utils>=0.3.0", "scipy"],
-                "last_update": "2026-07-15",
+                "last_update": "2026-12-29",
                 "trigger_types_supported": ["scheduler"]
             },
             {
@@ -315,7 +315,7 @@
                 "docs_file_link": "https://github.com/influxdata/influxdb3_plugins/blob/main/influxdata/gapfill/README.md",
                 "required_plugins": [],
                 "required_libraries": ["influxdata-plugin-utils>=0.3.0", "scipy"],
-                "last_update": "2026-07-21",
+                "last_update": "2026-12-29",
                 "trigger_types_supported": ["scheduler", "http"]
             },
             {
@@ -381,7 +381,7 @@
                 "docs_file_link": "https://github.com/influxdata/influxdb3_plugins/blob/main/influxdata/synthefy_nori_regression/README.md",
                 "required_plugins": [],
                 "required_libraries": ["influxdata-plugin-utils>=0.3.0", "requests"],
-                "last_update": "2026-07-30",
+                "last_update": "2026-12-29",
                 "trigger_types_supported": ["scheduler", "http"]
             },
             {
@@ -425,7 +425,7 @@
                 "docs_file_link": "https://github.com/influxdata/influxdb3_plugins/blob/main/influxdata/simple_data_replicator/README.md",
                 "required_plugins": [],
                 "required_libraries": ["influxdb3-python"],
-                "last_update": "2026-06-24",
+                "last_update": "2026-12-29",
                 "trigger_types_supported": ["scheduler", "data_writes"]
             },
             {
@@ -436,7 +436,7 @@
                 "docs_file_link": "https://github.com/influxdata/influxdb3_plugins/blob/main/influxdata/earthquake_sampler/README.md",
                 "required_plugins": [],
                 "required_libraries": ["influxdata-plugin-utils>=0.3.0"],
-                "last_update": "2026-08-22",
+                "last_update": "2026-12-29",
                 "trigger_types_supported": ["scheduler"]
             },
             {

@@ -163,7 +163,7 @@ import random
 import time
 import uuid
 from collections import defaultdict
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from string import Template
 from urllib.parse import urlparse
 
@@ -639,7 +639,7 @@ def process_scheduled_call(
 
     Args:
         influxdb3_local: InfluxDB client for querying, caching, and logging.
-        call_time (datetime): UTC timestamp at which the scheduler triggers this function.
+        call_time (datetime): Scheduled run time in the server's local time zone; the end of the window.
         args (dict):
             Required:
                 - measurement (str): Measurement name to query.
@@ -715,7 +715,8 @@ def process_scheduled_call(
 
         # Query data
         tags: list = get_measurement_tags(influxdb3_local, measurement, task_id)
-        end_time: datetime = call_time
+        # The engine passes call_time naive, in the server's local time zone.
+        end_time: datetime = call_time.astimezone(timezone.utc)
         start_time: datetime = end_time - window
         influxdb3_local.info(
             f"[{task_id}] Querying {measurement}.{field} from {start_time} to {end_time}"

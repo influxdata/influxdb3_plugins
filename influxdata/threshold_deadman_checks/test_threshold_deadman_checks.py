@@ -603,9 +603,16 @@ def test_writes_drop_alert_after_failed_delivery(monkeypatch, plugin_dir):
 # --- scheduled flow ---------------------------------------------------------
 
 
-def test_scheduled_window_bounds_treat_call_time_as_utc(
+# 2026-08-05 12:00:00 UTC
+TICK_TIMESTAMP = datetime(2026, 8, 5, 12, 0, tzinfo=timezone.utc).timestamp()
+TICK_WINDOW = "from 2026-08-05 11:50:00+00:00 to 2026-08-05 12:00:00+00:00"
+
+
+def test_scheduled_window_bounds_treat_naive_call_time_as_local(
     plugin_dir, sent, host_timezone
 ):
+    # The engine passes a naive datetime in the server's local time, so a naive
+    # 12:00 in Warsaw (CEST, UTC+2) is 10:00 UTC, not 12:00 UTC.
     host_timezone("Europe/Warsaw")
     client = FakeInfluxdb3Local(rows=[])
 
@@ -614,9 +621,41 @@ def test_scheduled_window_bounds_treat_call_time_as_utc(
     )
 
     assert any(
-        "from 2026-08-05 11:50:00+00:00 to 2026-08-05 12:00:00+00:00" in m
+        "from 2026-08-05 09:50:00+00:00 to 2026-08-05 10:00:00+00:00" in m
         for m in client.messages("info")
     )
+
+
+@pytest.mark.parametrize("zone", ["UTC", "America/New_York", "Asia/Kolkata"])
+def test_scheduled_window_is_the_same_utc_window_in_any_host_timezone(
+    plugin_dir, sent, host_timezone, zone
+):
+    host_timezone(zone)
+    client = FakeInfluxdb3Local(rows=[])
+    # Built the way the engine builds call_time: datetime.fromtimestamp(ts).
+    call_time = datetime.fromtimestamp(TICK_TIMESTAMP)
+
+    plugin.process_scheduled_call(
+        client, call_time, {**SCHEDULED_ARGS, "deadman_check": "true"}
+    )
+
+    assert any(TICK_WINDOW in m for m in client.messages("info"))
+
+
+def test_scheduled_window_accepts_timezone_aware_call_time(
+    plugin_dir, sent, host_timezone
+):
+    host_timezone("America/New_York")
+    client = FakeInfluxdb3Local(rows=[])
+    call_time = datetime.fromtimestamp(
+        TICK_TIMESTAMP, timezone(timedelta(hours=5, minutes=30))
+    )
+
+    plugin.process_scheduled_call(
+        client, call_time, {**SCHEDULED_ARGS, "deadman_check": "true"}
+    )
+
+    assert any(TICK_WINDOW in m for m in client.messages("info"))
 
 
 def test_scheduled_deadman_accumulates_then_resets_when_data_returns(plugin_dir, sent):
